@@ -20,6 +20,8 @@ endif()
 
 option(OTZARIA_VOICE_MINIAUDIO
   "Record with miniaudio on Windows too (other systems always use it)" OFF)
+option(OTZARIA_VOICE_TEST_BUILD
+  "Test build for measurements: never installs itself (see main.cpp)" OFF)
 
 set(SRC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # common/ is shared by both features; dictation/ and tts/ belong to one each.
@@ -150,4 +152,8 @@ if(WIN32)
     target_compile_options(otzaria-voice-pack-tests PRIVATE /utf-8 /W3 /EHsc)
   endif()
   add_test(NAME pack COMMAND otzaria-voice-pack-tests)
+endif()
+
+if(OTZARIA_VOICE_TEST_BUILD)
+  target_compile_definitions(otzaria-voice PRIVATE OTZARIA_VOICE_TEST_BUILD)
 endif()

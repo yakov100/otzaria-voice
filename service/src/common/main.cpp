@@ -192,10 +192,17 @@ int run(std::vector<std::string> args) {
   if (arg == "--install") return install::install(quiet);
   if (arg == "--uninstall") return install::uninstall(quiet);
   if (arg == "--serve") return service::serve();
+#ifdef OTZARIA_VOICE_TEST_BUILD
+  // A test build (cmake -DOTZARIA_VOICE_TEST_BUILD=ON) never installs itself
+  // and never serves without --serve: an unknown argument is a mistake.
+  std::fprintf(stderr, "otzaria-voice test build: use --serve or --eval\n");
+  return 4;
+#else
 #ifdef _WIN32
   if (!install::isInstalledCopy()) return install::install(false);
 #endif
   return service::serve();
+#endif
 }
 
 }  // namespace
