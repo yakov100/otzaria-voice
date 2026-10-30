@@ -46,6 +46,10 @@ class DictationState {
       sentenceDone_ = ups.back().isFinal;
       return;
     }
+    // Without an end after silence (the Word editor) any update is "heard", as
+    // before: an empty final with no draft (a segment opened and closed in one
+    // turn) must not let it end for lack of speech where it did not.
+    if (!autoEnd_.afterSilence.count()) heard_ = true;
     for (const auto& u : ups) {
       // The transcriber sends one final per segment and drafts only for the
       // open one; anything after a segment's final is ignored.
@@ -76,10 +80,12 @@ class DictationState {
     if (now - started_ > maxDuration_) return "time_limit";
     if (autoEnd_.afterSilence.count() && sentenceDone_ && now - lastUpdate_ > autoEnd_.afterSilence)
       return "silence";
-    // With keepShown, not in the middle of a segment: its first draft may be
-    // on its way.
+    // With keepShown, not in the middle of a segment (its first draft may be on
+    // its way), nor sooner than the end after silence after the last update:
+    // when words were shown and then erased, the user keeps the time to go on
+    // that a finished sentence gave before.
     if (autoEnd_.noSpeech.count() && !heard_ && now - started_ > autoEnd_.noSpeech &&
-        !(keepShown_ && segmentOpen))
+        !(keepShown_ && (segmentOpen || now - lastUpdate_ <= autoEnd_.afterSilence)))
       return "no_speech";
     return "";
   }

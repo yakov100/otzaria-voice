@@ -164,13 +164,28 @@ void cases() {
         {{1000, {draft(1, "שלום")}}, {2000, {final_(1, "שלום"), draft(2, "")}}, {2500, {final_(2, "")}}},
         {{900, 2000}, {1950, 2500}}, {"silence", 4000, 4020}, {"silence", 4000, 4020}, kTimeLimit,
         kTimeLimit);
+  // 10. An empty final with no draft before it (a segment opened and closed in
+  //     one turn, as while the engine loads): the Word editor must not end
+  //     where 2.5.1 did not.
+  check("10 empty final with no draft", {{1000, {final_(1, "")}}}, {{400, 1000}},
+        {"silence", 2500, 2520}, {"no_speech", 8000, 8020}, kTimeLimit, kTimeLimit);
+  // 11. Quiet speech from 6 s shows words, and at 9 s its final is empty too:
+  //     the search still waits 1.5 s before ending for no speech (the owner's
+  //     choice, 30.10), as the finished sentence gave before.
+  check("11 words shown, then erased after 8 s",
+        {{6250, {draft(1, "מילה")}}, {6500, {draft(1, "מילה")}}, {9000, {final_(1, "")}}},
+        {{6000, 9000}}, {"silence", 10500, 10520}, {"no_speech", 10500, 10520}, kTimeLimit,
+        kTimeLimit);
 }
 
 // keepShown false against the old code on random sequences: the same end at
-// the same tick. Includes what the transcriber never sends (a second final, a
-// draft after a final), and random ends besides the plugins'. With [keepShown]
-// true it must find differences (the test can see one); returns the count.
-int differential(bool keepShown) {
+// the same tick. Includes finals with no draft before them, what the
+// transcriber never sends (a second final, a draft after a final), and random
+// ends besides the plugins'. With [keepShown] true it must find differences
+// (the test can see one); returns the count. [wordEarlier]: with keepShown
+// true, counts the Word editor's runs where the new state ends before the old
+// one (must be none).
+int differential(bool keepShown, int* wordEarlier = nullptr) {
   std::mt19937 rng(20261030);
   auto chance = [&](double p) { return std::uniform_real_distribution<double>(0, 1)(rng) < p; };
   const int kRuns = 10000;
@@ -185,10 +200,18 @@ int differential(bool keepShown) {
     OldState old(T0, kMax, a);
     int segment = 1;
     bool open = false;
-    const double busy = 0.005 + 0.1 * (rng() % 100) / 100.0;  // how often a turn brings updates
+    // How often a turn brings updates: a third of the runs are sparse (a few
+    // updates in 100 s), where one noise and then long silence happen.
+    const double busy = run % 9 < 3 ? 0.0001 + 0.001 * (rng() % 100) / 100.0
+                                    : 0.005 + 0.1 * (rng() % 100) / 100.0;
     for (int t = 0; t <= 101000; t += 10) {
       const auto at = T0 + ms(t);
       const auto a1 = now.endReason(at, chance(0.5)), a2 = old.endReason(at);
+      if (wordEarlier && run % 3 == 1 && !a1.empty() && a2.empty()) {
+        if (*wordEarlier < 5)
+          std::printf("FAIL word ends earlier, run %d at %d ms: new %s\n", run, t, a1.c_str());
+        ++*wordEarlier;
+      }
       if (a1 != a2) {
         if (!keepShown && mismatches < 5)
           std::printf("FAIL differential run %d at %d ms: new %s, old %s\n", run, t, a1.c_str(),
@@ -204,6 +227,8 @@ int differential(bool keepShown) {
         const char* text = chance(0.4) ? "" : "מילה";
         if (chance(0.03)) {
           ups.push_back({segment - 1, text, chance(0.5)});  // never sent: after a final
+        } else if (!open && chance(0.1)) {
+          ups.push_back(final_(segment++, text));  // a segment with no draft
         } else if (!open || chance(0.6)) {
           open = true;
           ups.push_back(draft(segment, text));
@@ -227,10 +252,14 @@ int main() {
   if (same) failures++;
   std::printf("%s differential, keepShown=0 against 2.5.1: 10000 random sequences, %d mismatches\n",
               same ? "FAIL" : "ok  ", same);
-  const int seen = differential(true);
+  int wordEarlier = 0;
+  const int seen = differential(true, &wordEarlier);
   if (!seen) failures++;
   std::printf("%s differential sees a change: keepShown=1 differs from 2.5.1 in %d of 10000\n",
               seen ? "ok  " : "FAIL", seen);
+  if (wordEarlier) failures++;
+  std::printf("%s the Word editor never ends earlier with keepShown=1: %d earlier ends\n",
+              wordEarlier ? "FAIL" : "ok  ", wordEarlier);
   std::printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);
   return failures ? 1 : 0;
 }
