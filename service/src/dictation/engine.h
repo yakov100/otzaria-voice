@@ -223,6 +223,15 @@ struct LiveUpdate {
   bool isFinal;
 };
 
+// Measurement switches, read once from the environment.
+// OTZARIA_VOICE_KEEP_SHOWN=0: a segment with under kMinSpeechSec of speech frames
+// gets no final decode and its shown draft is erased, as up to service 2.5.1.
+// The default (1) decodes it when a draft already showed words.
+bool keepShownWords();
+// The absolute floor of the speech threshold (RMS of a 20 ms frame, 0.012, about
+// -38 dBFS); OTZARIA_VOICE_VAD_MIN overrides it.
+double vadMin();
+
 // Where a segment sat in the stream and when its final decode ran, for the
 // service's log. Positions count samples from the transcriber's first one.
 struct SegmentTiming {
@@ -232,10 +241,23 @@ struct SegmentTiming {
   size_t end = 0;             // the end of the frame that closed it; 0 while open
   size_t samples = 0;         // its length, preroll and closing silence included
   const char* closedBy = "";  // "silence", "length" (the 15 s cut) or "stop"
-  bool hasText = false;       // long enough for a final decode
+  bool hasText = false;       // its final update had text
   int drafts = 0;             // drafts decoded
   int skipped = 0;            // draft turns folded into a later draft
   std::chrono::steady_clock::time_point closing, decoded;  // the final decode's start and end
+  // Levels: RMS over its speech frames, its largest |sample|, the noise floor
+  // when it opened and closed, and the highest speech threshold while open.
+  double speechRms = 0, peak = 0, floorAtOpen = 0, floorAtClose = 0, maxThreshold = 0;
+  // Draft against final, in words of the decoder (before display):
+  bool shownWords = false;  // a draft showed words
+  int shownMax = 0;   // most words any of its drafts showed
+  int lastShown = 0;  // words of its last draft
+  int finalWords = -1;  // words of its final update; -1 = none was sent
+  bool erasedAfterEmpty = false;  // empty final; no draft had shown words
+  bool erasedShown = false;       // empty final after a draft that showed words
+  bool finalShorter = false;      // final at most lastShown - 2 words and under half of it
+  bool finalDifferent = false;    // final differs in half of the last draft's settled words
+  std::string lastDraft;  // the last draft's text, for --eval only (never logged)
 };
 
 class LiveTranscriber {
@@ -248,6 +270,8 @@ class LiveTranscriber {
   std::vector<LiveUpdate> finish();
   // One entry per segment so far, segment n at [n - 1].
   const std::vector<SegmentTiming>& timings() const { return timings_; }
+  // A segment is open (speech started and has not closed yet).
+  bool inSpeech() const { return inSpeech_; }
 
  private:
   void step(const float* part, size_t n, std::vector<LiveUpdate>& out);
@@ -274,6 +298,10 @@ class LiveTranscriber {
   std::vector<std::string> committed_;
   std::vector<std::string> previous_;
   bool hasPrevious_ = false;
+  bool shownWords_ = false;              // a draft of the open segment showed words
+  std::vector<std::string> lastShown_;   // the words of its last draft
+  double speechSq_ = 0;                  // sum of squares over its speech frames
+  size_t speechN_ = 0;
   size_t fed_ = 0;  // samples so far
   std::vector<SegmentTiming> timings_;
 };

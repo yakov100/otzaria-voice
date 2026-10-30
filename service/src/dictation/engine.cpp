@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -1107,7 +1108,36 @@ constexpr double kSilenceToEnd = 0.6;
 constexpr double kMaxSegment = 15.0;
 constexpr double kPrerollSec = 0.3;
 constexpr double kMinSpeechSec = 0.25;
+
+// Word-level edit distance (insertions, deletions, substitutions).
+size_t wordDistance(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+  std::vector<size_t> d(b.size() + 1);
+  for (size_t j = 0; j <= b.size(); j++) d[j] = j;
+  for (size_t i = 1; i <= a.size(); i++) {
+    size_t diag = d[0];
+    d[0] = i;
+    for (size_t j = 1; j <= b.size(); j++) {
+      const size_t up = d[j];
+      d[j] = std::min({d[j] + 1, d[j - 1] + 1, diag + (a[i - 1] == b[j - 1] ? 0 : 1)});
+      diag = up;
+    }
+  }
+  return d[b.size()];
+}
 }  // namespace
+
+bool keepShownWords() {
+  static const bool value = platform::env("OTZARIA_VOICE_KEEP_SHOWN") != "0";
+  return value;
+}
+
+double vadMin() {
+  static const double value = [] {
+    const auto v = platform::env("OTZARIA_VOICE_VAD_MIN");
+    return v.empty() ? 0.012 : std::max(0.0, atof(v.c_str()));
+  }();
+  return value;
+}
 
 LiveTranscriber::LiveTranscriber(CtcModel& model, const CtcDecoder& decoder,
                                  std::set<std::string> hotwords, std::vector<std::string> context,
@@ -1140,12 +1170,16 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
   const size_t at = fed_;
   fed_ += n;
   const double sec = double(n) / kRate;
-  double sum = 0;
-  for (size_t i = 0; i < n; i++) sum += double(part[i]) * part[i];
+  double sum = 0, peak = 0;
+  for (size_t i = 0; i < n; i++) {
+    sum += double(part[i]) * part[i];
+    peak = std::max(peak, double(std::fabs(part[i])));
+  }
   const double level = std::sqrt(sum / n);
   // Noise floor: drops at once, rises slowly.
   floor_ = floor_ < 0 ? level : std::min(level, floor_ * 1.02 + 1e-5);
-  const bool speaking = level > std::max(0.012, floor_ * 3);
+  const double threshold = std::max(vadMin(), floor_ * 3);
+  const bool speaking = level > threshold;
 
   if (!inSpeech_) {
     preroll_.emplace_back(part, part + n);
@@ -1161,7 +1195,15 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
     t.segment = segmentId_;
     t.speechStart = at;
     t.speechEnd = fed_;
+    t.floorAtOpen = floor_;
+    t.maxThreshold = threshold;
+    t.peak = peak;
+    t.speechRms = level;
     timings_.push_back(t);
+    speechSq_ = sum;
+    speechN_ = n;
+    shownWords_ = false;
+    lastShown_.clear();
     segment_.clear();
     for (const auto& p : preroll_) segment_.insert(segment_.end(), p.begin(), p.end());
     preroll_.clear();
@@ -1177,10 +1219,16 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
 
   segment_.insert(segment_.end(), part, part + n);
   sinceUpdate_ += n;
+  SegmentTiming& t = timings_.back();
+  t.peak = std::max(t.peak, peak);
+  t.maxThreshold = std::max(t.maxThreshold, threshold);
   if (speaking) {
     speechSec_ += sec;
     silenceSec_ = 0;
-    timings_.back().speechEnd = fed_;
+    t.speechEnd = fed_;
+    speechSq_ += sum;
+    speechN_ += n;
+    t.speechRms = std::sqrt(speechSq_ / double(speechN_));
   } else {
     silenceSec_ += sec;
   }
@@ -1218,7 +1266,14 @@ void LiveTranscriber::update(std::vector<LiveUpdate>& out) {
   std::vector<std::string> shown = committed_;
   if (hyp.size() > committed_.size())
     shown.insert(shown.end(), hyp.begin() + committed_.size(), hyp.end());
-  out.push_back({segmentId_, display(shown, true), false});
+  std::string text = display(shown, true);
+  SegmentTiming& t = timings_.back();
+  if (!text.empty()) shownWords_ = t.shownWords = true;
+  t.lastShown = int(shown.size());
+  t.shownMax = std::max(t.shownMax, t.lastShown);
+  t.lastDraft = text;
+  lastShown_ = std::move(shown);
+  out.push_back({segmentId_, std::move(text), false});
 }
 
 void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
@@ -1227,9 +1282,32 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
   SegmentTiming& t = timings_.back();
   t.end = fed_;
   t.samples = segment_.size();
-  t.hasText = speechSec_ >= kMinSpeechSec;
+  t.floorAtClose = floor_;
   t.closing = std::chrono::steady_clock::now();
-  if (speechSec_ >= kMinSpeechSec) {
+  // Draft against final, for the log and --eval (the final always replaces the
+  // draft: its beam and second pass are the more accurate).
+  auto record = [&](const std::vector<std::string>& words, const std::string& text) {
+    t.finalWords = int(words.size());
+    t.hasText = !text.empty();
+    if (text.empty()) {
+      (shownWords_ ? t.erasedShown : t.erasedAfterEmpty) = true;
+      return;
+    }
+    const int shown = int(lastShown_.size()), final = int(words.size());
+    t.finalShorter = final <= shown - 2 && 2 * final < shown;
+    // The last draft word may be cut ("חו" of "חושן"), and words the final adds
+    // at the end (after a stop, a cut or skipped drafts) are not a difference.
+    if (shown - 1 >= 2) {
+      const std::vector<std::string> settled(lastShown_.begin(), lastShown_.end() - 1);
+      const std::vector<std::string> head(
+          words.begin(), words.begin() + std::min(words.size(), settled.size()));
+      t.finalDifferent = 2 * wordDistance(settled, head) >= settled.size();
+    }
+  };
+  // A segment with little speech is a cough or a click, unless a draft already
+  // showed words: then the final decode settles it (the speech of a quiet
+  // microphone may stay under the threshold).
+  if (speechSec_ >= kMinSpeechSec || (keepShownWords() && shownWords_)) {
     CtcOutput r;
     const auto finalWords = recognize(kFinalBeam, &r);
     // With a second pass, it gets the final decode of the whole segment (the
@@ -1245,14 +1323,19 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
       if (finalWords.size() > committed_.size())
         words.insert(words.end(), finalWords.begin() + committed_.size(), finalWords.end());
     }
-    out.push_back({segmentId_, display(words, false), true});
+    std::string text = display(words, false);
+    record(words, text);
+    out.push_back({segmentId_, std::move(text), true});
     for (const auto& w : words) context_.push_back(normalizeLmWord(w));
     if (context_.size() > 2) context_.erase(context_.begin(), context_.end() - 2);
   } else if (hasPrevious_) {
-    // Too short (a cough, a click) after a draft was shown: clear it.
+    // Too short (a cough, a click) after a draft was sent: clear it.
+    record({}, "");
     out.push_back({segmentId_, "", true});
   }
   t.decoded = std::chrono::steady_clock::now();
+  shownWords_ = false;
+  lastShown_.clear();
   segment_.clear();
   segment_.shrink_to_fit();
   committed_.clear();

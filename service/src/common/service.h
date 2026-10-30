@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "audio.h"
+#include "dictation_state.h"
 #include "engine.h"
 #include "platform.h"
 
@@ -72,14 +73,6 @@ extern std::atomic<bool> microphoneAllowed;
 
 // Marks the engine as used now (idle unloading counts from here).
 void touchEngine();
-
-// Optional automatic ends of a dictation (0 = off).
-struct AutoEnd {
-  // After a finished sentence, this long without new speech ends it.
-  std::chrono::milliseconds afterSilence{0};
-  // Nothing said at all for this long ends it.
-  std::chrono::milliseconds noSpeech{0};
-};
 
 // Listens until stopped, cancelled or [maxDuration]; [sink] receives every
 // update. [alive] returning false aborts at once (the listener went away).

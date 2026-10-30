@@ -275,6 +275,13 @@ Engine& loadEngine() {
         voice::PhraseRescorer::loadWordSounds({packDir / "phrases" / "word_sounds.tsv",
                                                packDir.parent_path() / "personal_words.tsv"}));
   engine = std::move(e);
+  // The settings as JSON at the end of the line, so that a measurement can
+  // prove which ones a run had (otzaria-stt quickwins/recheck_meta.py).
+  char vadMin[32];
+  snprintf(vadMin, sizeof vadMin, "%g", voice::vadMin());
+  const std::string settings = "{\"packDir\":" + json::quote(platform::toUtf8(packDir)) +
+                               ",\"vadMin\":" + vadMin +
+                               ",\"keepShown\":" + (voice::keepShownWords() ? "1" : "0") + "}";
   platform::log("engine loaded in " +
                 std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
                                    std::chrono::steady_clock::now() - t0)
@@ -283,7 +290,8 @@ Engine& loadEngine() {
                 std::to_string(engine->phrases->size()) + ", sounded phrases " +
                 std::to_string(engine->rescorer ? engine->rescorer->sounded() : 0) +
                 ", word sounds " +
-                std::to_string(engine->rescorer ? engine->rescorer->wordSounds() : 0));
+                std::to_string(engine->rescorer ? engine->rescorer->wordSounds() : 0) +
+                ", settings " + settings);
   return *engine;
 }
 
@@ -893,8 +901,7 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
   voice::LiveTranscriber live(*e.model, *e.decoder, hotwords, context, e.rescorer.get());
   onReady();
   const auto started = Clock::now();
-  auto lastUpdate = started;
-  bool heard = false, sentenceDone = false;
+  DictationState state(started, maxDuration, autoEnd, voice::keepShownWords());
   // Timing of the live path, one summary line per dictation in service.log:
   // where a slow one lost its time (engine load, a long decode, a final pass).
   long firstTextMs = -1, decodeMax = 0, finalMax = 0;
@@ -968,28 +975,33 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
                   std::to_string(finalMax) + " ms, decodes over 250 ms " +
                   std::to_string(slowDecodes) + ", audio " + audio + ", ended " + why);
     if (chunks.empty()) return;
-    // One line per segment that got text: its length, the lag when its last
-    // frame reached the engine, and the final text's time after speech ended.
+    // One line per closed segment: its length, the lag when its last frame
+    // reached the engine, the final text's time after speech ended, its levels
+    // (speech RMS, peak, noise floor at open and close, highest threshold) and
+    // its draft against its final in words. No dictated text.
     for (const auto& t : timings) {
-      if (!t.end || !t.hasText) continue;
+      if (!t.end) continue;
       const auto sent = finalSent.find(t.segment);
-      char line[256];
+      const char* outcome = t.hasText                ? ""
+                            : t.erasedShown          ? ", erased after showing words"
+                            : t.erasedAfterEmpty     ? ", erased, nothing shown"
+                                                     : ", nothing sent";
+      char line[640];
       snprintf(line, sizeof line,
                "segment %d: %.1f s, closed by %s, lag at close %ld ms, final text %ld ms after "
-               "speech, final decode %ld ms, drafts %d (skipped %d)",
+               "speech, final decode %ld ms, drafts %d (skipped %d), level rms %.3f peak %.2f "
+               "floor %.4f-%.4f threshold max %.4f, words shown %d last %d final %d%s%s%s",
                t.segment, double(t.samples) / Microphone::kSampleRate, t.closedBy,
                ms(cameIn(t.end), t.closing),
                sent == finalSent.end() ? -1L : ms(spoken(t.speechEnd), sent->second),
-               ms(t.closing, t.decoded), t.drafts, t.skipped);
+               ms(t.closing, t.decoded), t.drafts, t.skipped, t.speechRms, t.peak, t.floorAtOpen,
+               t.floorAtClose, t.maxThreshold, t.shownMax, t.lastShown, t.finalWords, outcome,
+               t.finalShorter ? ", final shorter" : "", t.finalDifferent ? ", final different" : "");
       platform::log(line);
     }
   };
   auto take = [&](const std::vector<voice::LiveUpdate>& ups) {
-    if (!ups.empty()) {
-      lastUpdate = std::chrono::steady_clock::now();
-      heard = true;
-      sentenceDone = ups.back().isFinal;
-    }
+    state.onUpdates(ups, Clock::now());
     send(ups);
   };
   std::string reason = "stopped";
@@ -1001,17 +1013,8 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
       return "cancelled";
     }
     if (stopRequested) break;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - started > maxDuration) {
-      reason = "time_limit";
-      break;
-    }
-    if (autoEnd.afterSilence.count() && sentenceDone && now - lastUpdate > autoEnd.afterSilence) {
-      reason = "silence";
-      break;
-    }
-    if (autoEnd.noSpeech.count() && !heard && now - started > autoEnd.noSpeech) {
-      reason = "no_speech";
+    if (auto why = state.endReason(Clock::now(), live.inSpeech()); !why.empty()) {
+      reason = why;
       break;
     }
     if (!alive()) {
@@ -1252,12 +1255,35 @@ int evaluate(const platform::Path& manifest, const platform::Path& outPath) {
     std::string tags = "[";
     for (auto& t : row["tags"].arr()) tags += (tags.size() > 1 ? "," : "") + json::quote(t.str());
     tags += "]";
+    // Draft against final per recording (engine.h, SegmentTiming), and where
+    // each segment that erased shown words sat, with its last draft.
+    int segments = 0, shown = 0, erasedEmpty = 0, erasedShown = 0, shorter = 0, different = 0;
+    long wordsDiff = 0;
+    std::string examples = "[";
+    for (const auto& t : live.timings()) {
+      if (!t.end) continue;
+      segments++;
+      shown += t.shownWords;
+      erasedEmpty += t.erasedAfterEmpty;
+      erasedShown += t.erasedShown;
+      shorter += t.finalShorter;
+      different += t.finalDifferent;
+      if (t.finalWords >= 0) wordsDiff += t.finalWords - t.shownMax;
+      if (t.erasedShown)
+        examples += std::string(examples.size() > 1 ? "," : "") + "{\"segment\":" +
+                    std::to_string(t.segment) + ",\"start\":" + std::to_string(t.speechStart) +
+                    ",\"end\":" + std::to_string(t.end) + ",\"draft\":" + json::quote(t.lastDraft) + "}";
+    }
+    examples += "]";
     fprintf(out,
-            "{\"id\":%s,\"ref\":%s,\"hyp\":%s,\"hyp_live\":%s,\"ms\":%lld,\"tags\":%s,\"split\":%s}\n",
+            "{\"id\":%s,\"ref\":%s,\"hyp\":%s,\"hyp_live\":%s,\"ms\":%lld,\"tags\":%s,\"split\":%s,"
+            "\"segments\":%d,\"segments_shown\":%d,\"erased_after_empty\":%d,\"erased_shown\":%d,"
+            "\"final_shorter\":%d,\"final_different\":%d,\"words_diff\":%ld,\"erased_examples\":%s}\n",
             json::quote(row["id"].str()).c_str(), json::quote(row["ref"].str()).c_str(),
             json::quote(offline).c_str(), json::quote(streamed).c_str(),
             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-            tags.c_str(), json::quote(row["split"].str()).c_str());
+            tags.c_str(), json::quote(row["split"].str()).c_str(), segments, shown, erasedEmpty,
+            erasedShown, shorter, different, wordsDiff, examples.c_str());
     fflush(out);
   }
   fclose(out);

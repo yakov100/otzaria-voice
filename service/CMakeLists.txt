@@ -156,4 +156,9 @@ endif()
 
 if(OTZARIA_VOICE_TEST_BUILD)
   target_compile_definitions(otzaria-voice PRIVATE OTZARIA_VOICE_TEST_BUILD)
+  # The dictation's automatic end (dictation_state.h) against made-up updates.
+  add_executable(otzaria-voice-statetest ${CMAKE_CURRENT_SOURCE_DIR}/test/statetest.cpp)
+  if(MSVC)
+    target_compile_options(otzaria-voice-statetest PRIVATE /utf-8 /W3 /EHsc)
+  endif()
 endif()
