@@ -231,6 +231,19 @@ bool keepShownWords();
 // The absolute floor of the speech threshold (RMS of a 20 ms frame, 0.012, about
 // -38 dBFS); OTZARIA_VOICE_VAD_MIN overrides it.
 double vadMin();
+// The speech threshold follows the speaker's level (EXP-2026-013).
+// OTZARIA_VOICE_LEVEL unset or 0: the fixed vadMin(). 1 (L1): the absolute
+// threshold is 0.12 x the level estimate, between 0.0006 and vadMin(); the
+// estimate (one per process, 0.10 at first) is learned at the end of a segment
+// whose final has text, from the segment's largest 20 ms frame RMS: up at once,
+// down by half the distance. 2 (L2): L1, plus a cold start: while nothing was
+// learned in this process, 0.5 s of frames above the floor outside a segment
+// set the estimate to the largest of them.
+int levelRule();
+// The estimate, and its reset to the first value (--eval with
+// OTZARIA_VOICE_LEVEL_RESET=1: every recording starts cold).
+double levelEstimate();
+void resetLevelEstimate();
 
 // Where a segment sat in the stream and when its final decode ran, for the
 // service's log. Positions count samples from the transcriber's first one.
@@ -248,6 +261,9 @@ struct SegmentTiming {
   // Levels: RMS over its speech frames, its largest |sample|, the noise floor
   // when it opened and closed, and the highest speech threshold while open.
   double speechRms = 0, peak = 0, floorAtOpen = 0, floorAtClose = 0, maxThreshold = 0;
+  // The level rule: its largest 20 ms frame RMS, the estimate when it closed
+  // and the absolute part of the threshold at its last frame.
+  double framePeak = 0, levelEst = 0, absThreshold = 0;
   // Draft against final, in words of the decoder (before display):
   bool shownWords = false;  // a draft showed words
   int shownMax = 0;   // most words any of its drafts showed
@@ -302,6 +318,7 @@ class LiveTranscriber {
   std::vector<std::string> lastShown_;   // the words of its last draft
   double speechSq_ = 0;                  // sum of squares over its speech frames
   size_t speechN_ = 0;
+  double candSec_ = 0, candPeak_ = 0;    // L2 cold start: sound above the floor outside a segment
   size_t fed_ = 0;  // samples so far
   std::vector<SegmentTiming> timings_;
 };

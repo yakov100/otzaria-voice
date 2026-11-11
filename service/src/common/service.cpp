@@ -281,7 +281,8 @@ Engine& loadEngine() {
   snprintf(vadMin, sizeof vadMin, "%g", voice::vadMin());
   const std::string settings = "{\"packDir\":" + json::quote(platform::toUtf8(packDir)) +
                                ",\"vadMin\":" + vadMin +
-                               ",\"keepShown\":" + (voice::keepShownWords() ? "1" : "0") + "}";
+                               ",\"keepShown\":" + (voice::keepShownWords() ? "1" : "0") +
+                               ",\"level\":" + std::to_string(voice::levelRule()) + "}";
   platform::log("engine loaded in " +
                 std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
                                    std::chrono::steady_clock::now() - t0)
@@ -990,12 +991,14 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
       snprintf(line, sizeof line,
                "segment %d: %.1f s, closed by %s, lag at close %ld ms, final text %ld ms after "
                "speech, final decode %ld ms, drafts %d (skipped %d), level rms %.3f peak %.2f "
-               "floor %.4f-%.4f threshold max %.4f, words shown %d last %d final %d%s%s%s",
+               "floor %.4f-%.4f threshold max %.4f, frame peak %.4f estimate %.4f absolute %.4f, "
+               "words shown %d last %d final %d%s%s%s",
                t.segment, double(t.samples) / Microphone::kSampleRate, t.closedBy,
                ms(cameIn(t.end), t.closing),
                sent == finalSent.end() ? -1L : ms(spoken(t.speechEnd), sent->second),
                ms(t.closing, t.decoded), t.drafts, t.skipped, t.speechRms, t.peak, t.floorAtOpen,
-               t.floorAtClose, t.maxThreshold, t.shownMax, t.lastShown, t.finalWords, outcome,
+               t.floorAtClose, t.maxThreshold, t.framePeak, t.levelEst, t.absThreshold, t.shownMax,
+               t.lastShown, t.finalWords, outcome,
                t.finalShorter ? ", final shorter" : "", t.finalDifferent ? ", final different" : "");
       platform::log(line);
     }
@@ -1241,6 +1244,9 @@ int evaluate(const platform::Path& manifest, const platform::Path& outPath) {
       offline = e.decoder->display(text);
     }
     auto t1 = std::chrono::steady_clock::now();
+    // Measurement only: every recording starts cold, as the first dictation
+    // after the service starts (the level estimate otherwise carries over).
+    if (platform::env("OTZARIA_VOICE_LEVEL_RESET") == "1") voice::resetLevelEstimate();
     voice::LiveTranscriber live(*e.model, *e.decoder, {}, {}, e.rescorer.get());
     std::map<int, std::string> segs;
     // Half a second of silence after the end, as when the user stops talking.
@@ -1278,12 +1284,13 @@ int evaluate(const platform::Path& manifest, const platform::Path& outPath) {
     fprintf(out,
             "{\"id\":%s,\"ref\":%s,\"hyp\":%s,\"hyp_live\":%s,\"ms\":%lld,\"tags\":%s,\"split\":%s,"
             "\"segments\":%d,\"segments_shown\":%d,\"erased_after_empty\":%d,\"erased_shown\":%d,"
-            "\"final_shorter\":%d,\"final_different\":%d,\"words_diff\":%ld,\"erased_examples\":%s}\n",
+            "\"final_shorter\":%d,\"final_different\":%d,\"words_diff\":%ld,\"erased_examples\":%s,"
+            "\"level_est\":%.4f}\n",
             json::quote(row["id"].str()).c_str(), json::quote(row["ref"].str()).c_str(),
             json::quote(offline).c_str(), json::quote(streamed).c_str(),
             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
             tags.c_str(), json::quote(row["split"].str()).c_str(), segments, shown, erasedEmpty,
-            erasedShown, shorter, different, wordsDiff, examples.c_str());
+            erasedShown, shorter, different, wordsDiff, examples.c_str(), voice::levelEstimate());
     fflush(out);
   }
   fclose(out);

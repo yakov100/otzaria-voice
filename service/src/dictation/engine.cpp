@@ -1139,6 +1139,36 @@ double vadMin() {
   return value;
 }
 
+// The level rule (EXP-2026-013). The estimate E is one per process: the largest
+// 20 ms frame RMS of the speaker's recognized speech, starting at kLevelRef.
+namespace {
+constexpr double kLevelRef = 0.10;     // R: from here up the threshold is vadMin()
+constexpr double kLevelRatio = 0.12;   // the absolute threshold = kLevelRatio * E
+constexpr double kLevelFloor = 0.0006; // and never under this
+constexpr double kColdSec = 0.5;       // L2: this much sound above the floor starts cold
+double levelEst = kLevelRef;
+bool levelLearned = false;  // E was set in this process (a recognized segment, or the cold start)
+}  // namespace
+
+int levelRule() {
+  static const int value = [] {
+    const auto v = platform::env("OTZARIA_VOICE_LEVEL");
+    if (v.empty() || v == "0") return 0;
+    if (v == "1") return 1;
+    if (v == "2") return 2;
+    platform::log("level rule unknown: " + v);
+    return 0;
+  }();
+  return value;
+}
+
+double levelEstimate() { return levelEst; }
+
+void resetLevelEstimate() {
+  levelEst = kLevelRef;
+  levelLearned = false;
+}
+
 LiveTranscriber::LiveTranscriber(CtcModel& model, const CtcDecoder& decoder,
                                  std::set<std::string> hotwords, std::vector<std::string> context,
                                  const PhraseRescorer* rescorer)
@@ -1178,7 +1208,24 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
   const double level = std::sqrt(sum / n);
   // Noise floor: drops at once, rises slowly.
   floor_ = floor_ < 0 ? level : std::min(level, floor_ * 1.02 + 1e-5);
-  const double threshold = std::max(vadMin(), floor_ * 3);
+  const int rule = levelRule();
+  // L2, cold start: nothing was learned in this process, and sound above the
+  // floor keeps arriving outside a segment: the estimate is its largest frame.
+  if (rule == 2 && !levelLearned && !inSpeech_) {
+    if (level > std::max(kLevelFloor, floor_ * 3)) {
+      candSec_ += sec;
+      candPeak_ = std::max(candPeak_, level);
+    }
+    if (candSec_ >= kColdSec) {
+      levelEst = candPeak_;
+      levelLearned = true;
+    }
+  }
+  // The absolute part of the threshold: fixed (rule 0), or a share of the
+  // speaker's level, never above the fixed one.
+  const double absolute =
+      rule == 0 ? vadMin() : std::min(vadMin(), std::max(kLevelFloor, kLevelRatio * levelEst));
+  const double threshold = std::max(absolute, floor_ * 3);
   const bool speaking = level > threshold;
 
   if (!inSpeech_) {
@@ -1199,6 +1246,8 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
     t.maxThreshold = threshold;
     t.peak = peak;
     t.speechRms = level;
+    t.framePeak = level;
+    t.absThreshold = absolute;
     timings_.push_back(t);
     speechSq_ = sum;
     speechN_ = n;
@@ -1222,6 +1271,8 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
   SegmentTiming& t = timings_.back();
   t.peak = std::max(t.peak, peak);
   t.maxThreshold = std::max(t.maxThreshold, threshold);
+  t.framePeak = std::max(t.framePeak, level);
+  t.absThreshold = absolute;
   if (speaking) {
     speechSec_ += sec;
     silenceSec_ = 0;
@@ -1325,6 +1376,12 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
     }
     std::string text = display(words, false);
     record(words, text);
+    // The level rule learns from a segment whose final has text: up at once,
+    // down by half the distance.
+    if (levelRule() != 0 && t.hasText) {
+      levelEst = std::max(t.framePeak, 0.5 * levelEst + 0.5 * t.framePeak);
+      levelLearned = true;
+    }
     out.push_back({segmentId_, std::move(text), true});
     for (const auto& w : words) context_.push_back(normalizeLmWord(w));
     if (context_.size() > 2) context_.erase(context_.begin(), context_.end() - 2);
@@ -1334,6 +1391,7 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
     out.push_back({segmentId_, "", true});
   }
   t.decoded = std::chrono::steady_clock::now();
+  t.levelEst = levelEst;
   shownWords_ = false;
   lastShown_.clear();
   segment_.clear();
