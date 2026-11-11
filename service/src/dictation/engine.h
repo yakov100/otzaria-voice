@@ -232,7 +232,7 @@ bool keepShownWords();
 // -38 dBFS); OTZARIA_VOICE_VAD_MIN overrides it.
 double vadMin();
 // The speech threshold follows the speaker's level (EXP-2026-013).
-// OTZARIA_VOICE_LEVEL unset or 0: the fixed vadMin(). 1 (L1): the absolute
+// OTZARIA_VOICE_LEVEL=0: the fixed vadMin(). Unset or 1 (L1, the default): the absolute
 // threshold is 0.12 x the level estimate, between 0.0006 and vadMin(); the
 // estimate (one per process, 0.10 at first) is learned at the end of a segment
 // whose final has text, from the segment's largest 20 ms frame RMS: up at once,

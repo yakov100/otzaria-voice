@@ -1153,7 +1153,8 @@ bool levelLearned = false;  // E was set in this process (a recognized segment, 
 int levelRule() {
   static const int value = [] {
     const auto v = platform::env("OTZARIA_VOICE_LEVEL");
-    if (v.empty() || v == "0") return 0;
+    if (v.empty()) return 1;  // the default: L1
+    if (v == "0") return 0;
     if (v == "1") return 1;
     if (v == "2") return 2;
     platform::log("level rule unknown: " + v);
