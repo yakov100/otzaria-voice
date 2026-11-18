@@ -132,7 +132,14 @@ class CtcDecoder {
   // Normalized text (no display forms). [context]: last written words, normalized.
   std::string decode(const CtcOutput& out, int beam, const std::set<std::string>& hotwords,
                      const std::vector<std::string>& context) const;
-  std::string display(const std::string& text) const;
+  // The words as shown: letter names as letters (letters.h), the others in
+  // their library spelling. [before]: the words written before [text], last last.
+  std::string display(const std::string& text, const std::vector<std::string>& before = {}) const;
+  // [lastIsDraft]: the last word may be cut ("חו" of "חושן"); a library spelling
+  // would turn it into an abbreviation, so it is shown as is, and so are the
+  // letter names it would join.
+  std::string display(const std::vector<std::string>& words, const std::vector<std::string>& before,
+                      bool lastIsDraft) const;
 
  private:
   std::vector<std::string> vocab_;

@@ -34,6 +34,7 @@ set(COMMON_SOURCES
   ${SRC_COMMON}/audio.cpp
   ${SRC_COMMON}/handoff.cpp
   ${SRC_DICTATION}/engine.cpp
+  ${SRC_DICTATION}/letters.cpp
   ${SRC_TTS}/light.cpp
   ${SRC_TTS}/nakdan.cpp
   ${SRC_TTS}/narrator.cpp
@@ -141,6 +142,12 @@ if(MSVC)
   target_compile_options(otzaria-voice-tests PRIVATE /utf-8 /W3 /EHsc)
 endif()
 add_test(NAME handoff COMMAND otzaria-voice-tests)
+add_executable(otzaria-voice-letters-tests tests/letters_test.cpp ${SRC_DICTATION}/letters.cpp)
+if(MSVC)
+  set_property(TARGET otzaria-voice-letters-tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  target_compile_options(otzaria-voice-letters-tests PRIVATE /utf-8 /W3 /EHsc)
+endif()
+add_test(NAME letters COMMAND otzaria-voice-letters-tests)
 if(WIN32)
   add_executable(otzaria-voice-pack-tests tests/pack_test.cpp
     ${SRC_COMMON}/pack_win.cpp ${SRC_COMMON}/platform.cpp ${SRC_COMMON}/util.cpp)

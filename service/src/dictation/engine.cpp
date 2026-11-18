@@ -15,6 +15,7 @@
 
 #include "../../third_party/onnxruntime_c_api.h"
 #include "json.h"
+#include "letters.h"
 #include "platform.h"
 #include "util.h"
 
@@ -611,14 +612,42 @@ std::string CtcDecoder::decode(const CtcOutput& out, int beamWidth,
   return best ? util::trim(best->text) : "";
 }
 
-std::string CtcDecoder::display(const std::string& text) const {
+std::string CtcDecoder::display(const std::string& text,
+                                const std::vector<std::string>& before) const {
+  std::vector<std::string> words;
+  for (auto& w : util::split(text, ' '))
+    if (!w.empty()) words.push_back(std::move(w));
+  return display(words, before, false);
+}
+
+std::string CtcDecoder::display(const std::vector<std::string>& given,
+                                const std::vector<std::string>& before, bool lastIsDraft) const {
+  // One word per item (a second pass's word may hold a space), but the draft
+  // word as it came: as before letter names were written.
+  std::vector<std::string> words;
+  const bool draft = lastIsDraft && !given.empty();
+  for (size_t i = 0; i + (draft ? 1 : 0) < given.size(); i++)
+    for (auto& w : util::split(given[i], ' '))
+      if (!w.empty()) words.push_back(std::move(w));
+  if (draft) words.push_back(given.back());
   std::string out;
-  for (const auto& w : util::split(text, ' ')) {
-    if (w.empty()) continue;
-    std::string d = lm_.displayOf(lm_.idOf(normalizeLmWord(w)));
-    if (d.empty()) d = restoreFinal(w);
+  auto add = [&](const std::string& d) {
     if (!out.empty()) out += ' ';
     out += d;
+  };
+  const auto written = writeLetterNames(words, before);
+  size_t at = 0;  // the first input word [w] stands for
+  for (size_t i = 0; i < written.size(); i++) {
+    const auto& w = written[i];
+    if (draft && i + 1 == written.size()) {
+      for (size_t k = at; k < at + w.words; k++) add(words[k]);
+    } else if (w.letters) {
+      add(w.text);
+    } else {
+      const std::string d = lm_.displayOf(lm_.idOf(normalizeLmWord(w.text)));
+      add(d.empty() ? restoreFinal(w.text) : d);
+    }
+    at += w.words;
   }
   return out;
 }
@@ -1402,21 +1431,11 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
   hasPrevious_ = false;
 }
 
-// The last draft word may be cut ("חו" of "חושן"); a library spelling would turn
-// it into an abbreviation, so it is shown as is.
+// [context_] holds the words written before this segment: a numbering word said
+// before the pause still makes the letter names after it letters.
 std::string LiveTranscriber::display(const std::vector<std::string>& words,
                                      bool lastIsDraft) const {
-  auto join = [](const std::vector<std::string>& ws, size_t n) {
-    std::string s;
-    for (size_t i = 0; i < n; i++) {
-      if (i) s += ' ';
-      s += ws[i];
-    }
-    return s;
-  };
-  if (!lastIsDraft || words.empty()) return decoder_.display(join(words, words.size()));
-  const std::string head = decoder_.display(join(words, words.size() - 1));
-  return head.empty() ? words.back() : head + " " + words.back();
+  return decoder_.display(words, context_, lastIsDraft);
 }
 
 }  // namespace voice
