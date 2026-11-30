@@ -55,7 +55,7 @@
 
 namespace service {
 
-const char* kVersion = "2.5.7";
+const char* kVersion = "2.5.8";
 const char* kServiceId = "com.yaakovisrael.voice-search";
 
 namespace {

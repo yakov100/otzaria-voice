@@ -1,6 +1,6 @@
-# רישיון שימוש מוגבל: מודל השפה, מודל הזיהוי של voice-pack-v5 והקול "חיים" של שירות הדיבור לאוצריא
+# רישיון שימוש מוגבל: מודל השפה, מודלי הזיהוי של voice-pack-v5 ושל voice-pack-v6 והקול "חיים" של שירות הדיבור לאוצריא
 
-גרסה 1.2, ‏21.11.2026. בגרסה 1.1 (18.11.2026) לא היה בסעיף 4 המזהה `com.yaakovisrael.voice-search`, ובגרסה 1.0 (4.11.2026) לא היה גם פריט 3 בסעיף 1. © 2026 yakov100 ("בעל הזכויות").
+גרסה 1.3, ‏30.11.2026. בגרסה 1.2 (21.11.2026) לא היה בפריט 3 בסעיף 1 המודל של `voice-pack-v6`. בגרסה 1.1 (18.11.2026) לא היה גם בסעיף 4 המזהה `com.yaakovisrael.voice-search`, ובגרסה 1.0 (4.11.2026) לא היה פריט 3 בסעיף 1. © 2026 yakov100 ("בעל הזכויות").
 
 **בקצרה:** אם אתם משתמשים בשירות דרך אוצריא והתוספים המאושרים, אין לכם מה לעשות, רק לא להפיץ קובצי שמע בקול "חיים". אסור לקחת את הקבצים שבסעיף 1 לשימוש מחוץ לשירות ולאוצריא.
 
@@ -12,17 +12,17 @@
 
 1. **מודל השפה** (`lm/library.otzlm`) בכל חבילת קול, כולל `voice-pack-v3` ו-`voice-pack-v4`. בחבילות האלה לא נכתב לו רישיון קודם.
 2. **הקול "חיים"** (`voices/chaim.otzvoice`), כולל העותק שבחבילת ההקראה `voice-model-v1`, ועותקים וגרסאות של הקובץ הזה.
-3. **מודל זיהוי הדיבור של `voice-pack-v5`** (`ctc/model.int8.onnx` בחבילה הזו, SHA-256 ‏18a606737737bc8259ce8a63a66a6404ebc7b57744ef42281c5f8996002df06b), כולל עותקים והמרות שלו. ההגבלה חלה על כל המודל, גם על זיהוי בהגייה רגילה.
+3. **מודלי זיהוי הדיבור של `voice-pack-v5` ושל `voice-pack-v6`** (`ctc/model.int8.onnx` בחבילות האלה, SHA-256 ‏18a606737737bc8259ce8a63a66a6404ebc7b57744ef42281c5f8996002df06b ו-641d63c300a1d27327b18408f8e226d6068c1f9b267bf404cff203a40ff4448e), כולל עותקים והמרות שלהם. ההגבלה חלה על כל מודל במלואו, גם על זיהוי בהגייה רגילה.
 
 ## 2. על מה הרישיון לא חל
 
 הקבצים האלה נשארים ברישיון שלהם בלבד, והרישיון הזה לא מוסיף להם שום תנאי:
 
 - התוכן של המאגר, שברישיון MIT (הקובץ [`LICENSE`](LICENSE)).
-- מודל זיהוי הדיבור (`ctc/`) שבחבילות `voice-pack-v3` ו-`voice-pack-v4`, שהוא ברישיון MIT; ושאר הקבצים בתיקייה `ctc/` של `voice-pack-v5`, שהם ברישיון MIT. בחבילות שבעל הזכויות מפרסם אחרי `voice-pack-v5`, מודל הזיהוי הוא ברישיון שכתוב בקובץ `LICENSES.txt` שלהן, גם אם הוא נגזר מהמודל שבפריט 3 בסעיף 1.
+- מודל זיהוי הדיבור (`ctc/`) שבחבילות `voice-pack-v3` ו-`voice-pack-v4`, שהוא ברישיון MIT; ושאר הקבצים בתיקייה `ctc/` של `voice-pack-v5` ושל `voice-pack-v6`, שהם ברישיון MIT. בחבילות שבעל הזכויות מפרסם אחרי `voice-pack-v6`, מודל הזיהוי הוא ברישיון שכתוב בקובץ `LICENSES.txt` שלהן, גם אם הוא נגזר מהמודלים שבפריט 3 בסעיף 1.
 - קבצים ברישיונות Creative Commons. למשל: רשימות הצליל (`phrases/talmud_sounds.tsv`, ‏`phrases/word_sounds.tsv`) ומילון הניקוד, שהם ב-CC BY-SA 4.0, ו-`nakdan_tokenizer.json` של דיקטה, שהוא ב-CC BY 4.0.
 - מודלים של צד שלישי שבחבילות, כמו Chatterbox ו-Phonikud, וכל קובץ אחר שקובץ `LICENSES.txt` בחבילה מייחס לו רישיון אחר.
-- הקול הקל "חיים קל" ומודלים עתידיים אחרים, חוץ ממודל השפה ומהמודל שבפריט 3 בסעיף 1. הרישיון שלהם ייכתב בחבילה שלהם.
+- הקול הקל "חיים קל" ומודלים עתידיים אחרים, חוץ ממודל השפה ומהמודלים שבפריט 3 בסעיף 1. הרישיון שלהם ייכתב בחבילה שלהם.
 
 ## 3. מה מותר
 
@@ -86,21 +86,21 @@
 
 ## English translation (for convenience; the Hebrew text governs)
 
-**Restricted use license: the language model, the speech recognition model of voice-pack-v5 and the voice "חיים" (Chaim) of the Otzaria voice service.** Version 1.2, November 21, 2026. Version 1.1 (November 18, 2026) did not list `com.yaakovisrael.voice-search` in section 4, and version 1.0 (November 4, 2026) also had no item 1(c). © 2026 yakov100 (the "Owner").
+**Restricted use license: the language model, the speech recognition models of voice-pack-v5 and voice-pack-v6 and the voice "חיים" (Chaim) of the Otzaria voice service.** Version 1.3, November 30, 2026. Version 1.2 (November 21, 2026) did not include the model of `voice-pack-v6` in item 1(c); version 1.1 (November 18, 2026) also did not list `com.yaakovisrael.voice-search` in section 4; and version 1.0 (November 4, 2026) had no item 1(c). © 2026 yakov100 (the "Owner").
 
 **In short:** if you use the service through Otzaria and the approved plugins, there is nothing you need to do, except not distributing audio files in the voice "חיים". The files in section 1 may not be taken for use outside the service and Otzaria.
 
 1. **Scope.** This license covers the following "Restricted Files":
    (a) the language model (`lm/library.otzlm`) in every voice pack, including `voice-pack-v3` and `voice-pack-v4`, where no license had been stated for it;
    (b) the voice "חיים" (`voices/chaim.otzvoice`), including the copy in the reading-aloud pack `voice-model-v1`, and copies and versions of that file;
-   (c) the speech recognition model of `voice-pack-v5` (`ctc/model.int8.onnx` in that pack, SHA-256 18a606737737bc8259ce8a63a66a6404ebc7b57744ef42281c5f8996002df06b), and copies and conversions of it. The restriction covers the whole model, including recognition in plain pronunciation.
+   (c) the speech recognition models of `voice-pack-v5` and `voice-pack-v6` (`ctc/model.int8.onnx` in those packs, SHA-256 18a606737737bc8259ce8a63a66a6404ebc7b57744ef42281c5f8996002df06b and 641d63c300a1d27327b18408f8e226d6068c1f9b267bf404cff203a40ff4448e), and copies and conversions of them. The restriction covers each whole model, including recognition in plain pronunciation.
 
 2. **Not covered.** The following files stay under their own licenses only, and this license adds no terms to them:
    - the contents of the repository (MIT, see `LICENSE`);
-   - the speech recognition model (`ctc/`) in `voice-pack-v3` and `voice-pack-v4`, under MIT, and the other files in `ctc/` of `voice-pack-v5`, under MIT; in packs that the Owner publishes after `voice-pack-v5`, the speech recognition model is under the license stated in their `LICENSES.txt`, even if it is derived from the model in item 1(c);
+   - the speech recognition model (`ctc/`) in `voice-pack-v3` and `voice-pack-v4`, under MIT, and the other files in `ctc/` of `voice-pack-v5` and `voice-pack-v6`, under MIT; in packs that the Owner publishes after `voice-pack-v6`, the speech recognition model is under the license stated in their `LICENSES.txt`, even if it is derived from the models in item 1(c);
    - files under Creative Commons licenses (the sound lists, the nikud lexicon, Dicta's `nakdan_tokenizer.json`);
    - third-party models (such as Chatterbox and Phonikud), and any file that a pack's `LICENSES.txt` puts under another license;
-   - the light voice and other future models, other than the language model and the model in item 1(c), whose license will be stated in their own pack.
+   - the light voice and other future models, other than the language model and the models in item 1(c), whose license will be stated in their own pack.
 
 3. **Permitted use.** You may download and use the Restricted Files free of charge, only:
    (a) in the Otzaria voice service, as published by the Owner at https://github.com/yakov100/otzaria-voice, on the user's own computer or phone, including its command-line modes; requests to the service that use the Restricted Files may come only from the official Otzaria release and the approved plugins in section 4;

@@ -24,8 +24,9 @@ The MIT License above covers the contents of this repository, except
 third-party code (service/third_party/), which keeps its own license. It does
 not cover the model files that the service downloads or that the installers
 include:
-  - The language model (lm/library.otzlm), the speech recognition model of
-    voice pack 5 (ctc/model.int8.onnx in voice-pack-v5) and the voice "Chaim"
+  - The language model (lm/library.otzlm), the speech recognition models of
+    voice packs 5 and 6 (ctc/model.int8.onnx in voice-pack-v5 and voice-pack-v6)
+    and the voice "Chaim"
     (voices/chaim.otzvoice) are under a restricted license; see
     MODELS-LICENSE.md.
   - The other files of each voice pack, including the speech recognition model
