@@ -39,7 +39,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PACK_CACHE_KEY: voice-pack-v5-be7a546f67fb8c90d5db9ac3fee940c43854b1e322809499bd3fee46c07c0ef7
+  PACK_CACHE_KEY: voice-pack-v6-e2512a677be475c20f1cf838bc21881de06313230fdf0f63de100c1c11c13082
   # ONNX Runtime 1.28.0 comes from Microsoft's NuGet package (installer/fetch-ort.sh,
   # which pins its SHA-256 and checks a cached copy against it before every use,
   # downloading it from nuget.org if it does not match). The cache key follows the

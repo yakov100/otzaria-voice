@@ -16,10 +16,10 @@
 namespace pack {
 
 const Release kRelease = {
-    5,
-    "https://github.com/yakov100/otzaria-voice/releases/download/voice-pack-v5/otzaria-voice-he-v5.zip",
-    334199960,
-    "be7a546f67fb8c90d5db9ac3fee940c43854b1e322809499bd3fee46c07c0ef7",
+    6,
+    "https://github.com/yakov100/otzaria-voice/releases/download/voice-pack-v6/otzaria-voice-he-v6.zip",
+    334200939,
+    "e2512a677be475c20f1cf838bc21881de06313230fdf0f63de100c1c11c13082",
 };
 
 namespace fs = std::filesystem;

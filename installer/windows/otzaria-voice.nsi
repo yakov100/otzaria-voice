@@ -4,7 +4,7 @@
 ; Compile (NSIS 3, Unicode):
 ;   makensis /DAppVersion=2.5.5 /DSourceExe=path\otzaria-voice.exe
 ;            /DSourceExeArm64=path\otzaria-voice-arm64.exe /DPluginFile=path\plugin.otzplugin
-;            [/DPackZip=path\otzaria-voice-he-v5.zip]
+;            [/DPackZip=path\otzaria-voice-he-v6.zip]
 ;            /DOutFile=path\setup.exe otzaria-voice.nsi
 ;
 ; Why NSIS and not Inno Setup (otzaria-voice.iss): the store opens every
