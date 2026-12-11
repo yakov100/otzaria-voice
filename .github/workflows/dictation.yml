@@ -57,6 +57,7 @@ jobs:
       - name: בדיקות התוסף
         run: |
           node plugins/dictation/test/fieldLimit.test.js
+          node plugins/dictation/test/revise.test.js
           node plugins/dictation/test/serviceInstall.test.js
 
       # The store edition (packages/store) rides inside the store's Windows installer, built and

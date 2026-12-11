@@ -7,7 +7,7 @@
 const END_AFTER_SILENCE_MS = 1500;
 const NO_SPEECH_MS = 8000;
 
-let current = null; // { id, signal, segments, stopping, cancelled }
+let current = null; // { id, signal, segments, revision, stopping, cancelled }
 let nextId = 1;
 
 function isDictating() {
@@ -41,12 +41,16 @@ function contextWords(text) {
  */
 async function dictate(options, hooks) {
   if (current) throw new ServiceError('busy', 'already dictating');
-  const s = { id: nextId++, signal: {}, segments: {}, stopping: false, cancelled: false };
+  const s = { id: nextId++, signal: {}, segments: {}, revision: {}, stopping: false, cancelled: false };
   current = s;
   const body = JSON.stringify({
     context: contextWords(options && options.before),
     endAfterSilenceMs: END_AFTER_SILENCE_MS,
     noSpeechMs: NO_SPEECH_MS,
+    // From service 2.5.9: sentences that already ended are decoded again together, in the
+    // background, and their text may change (updates marked "revised"). An older service
+    // ignores the field.
+    revise: true,
   });
   let reason = 'error';
   try {
@@ -55,7 +59,22 @@ async function dictate(options, hooks) {
       if (ev.type === 'ready') {
         if (hooks.onReady) hooks.onReady();
       } else if (ev.type === 'update') {
-        s.segments[ev.segment] = ev.text;
+        if (ev.revised) {
+          // A revision comes as several updates, one after the other: "" for every segment of
+          // its window but the first, then the first one with the whole text, "revisedLast"
+          // and the number of updates ("revisedCount"). Written one by one, the joined text
+          // would lose the window's words for a moment, and a revision cut in the middle would
+          // lose them for good. So its parts wait, and go in together when the last one comes.
+          s.revision[ev.segment] = ev.text;
+          if (!ev.revisedLast) continue;
+          const parts = s.revision;
+          s.revision = {};
+          if (typeof ev.revisedCount === 'number' && ev.revisedCount !== Object.keys(parts).length) continue;
+          Object.assign(s.segments, parts);
+        } else {
+          s.revision = {}; // a revision that did not reach its last update is dropped whole
+          s.segments[ev.segment] = ev.text;
+        }
         if (hooks.onText) hooks.onText(composeText(s.segments), ev.final);
       } else if (ev.type === 'error') {
         sayError('זיהוי הדיבור נכשל: ' + ev.message);
