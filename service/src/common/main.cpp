@@ -3,7 +3,7 @@
 //   otzaria-voice --serve               run the service (what login start runs)
 //   otzaria-voice --install [--quiet]   install for this user, start at login, run now
 //   otzaria-voice --uninstall [--quiet] stop, remove login start and program files
-//   otzaria-voice --eval <manifest.jsonl> <out.jsonl>   accuracy evaluation
+//   otzaria-voice --eval <manifest.jsonl> <out.jsonl> [--revise]   accuracy evaluation
 //   otzaria-voice --narrate <models> <voice> <text.txt> <out dir>   reading-aloud test
 //   otzaria-voice --light <model.onnx> <text.txt> <out dir> [--raw]  light-voice test
 //   otzaria-voice --version
@@ -135,7 +135,9 @@ int run(std::vector<std::string> args) {
   const std::string arg = args.size() > 1 ? args[1] : "";
   if (arg == "--eval" && args.size() > 3) {
     try {
-      return service::evaluate(platform::fromUtf8(args[2]), platform::fromUtf8(args[3]));
+      // --revise, right after the two paths: the live path runs with the revise worker.
+      return service::evaluate(platform::fromUtf8(args[2]), platform::fromUtf8(args[3]),
+                               args.size() > 4 && args[4] == "--revise");
     } catch (const std::exception& ex) {
       platform::log(std::string("eval: ") + ex.what());
       return 3;

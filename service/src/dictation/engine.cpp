@@ -1205,8 +1205,15 @@ LiveTranscriber::LiveTranscriber(CtcModel& model, const CtcDecoder& decoder,
     : model_(model), decoder_(decoder), rescorer_(rescorer), hotwords_(std::move(hotwords)),
       context_(std::move(context)) {}
 
+LiveTranscriber::~LiveTranscriber() {
+  if (worker_.joinable()) stopWorker();
+}
+
 std::vector<LiveUpdate> LiveTranscriber::add(const float* chunk, size_t n) {
   std::vector<LiveUpdate> out;
+  call_ = calls_++;
+  // What the revise worker finished before this call goes out first.
+  if (revise_) collect(out, call_);
   constexpr size_t frame = 320;  // 20ms
   draftDue_ = false;
   for (size_t o = 0; o < n; o += frame) step(chunk + o, std::min(frame, n - o), out);
@@ -1219,6 +1226,8 @@ std::vector<LiveUpdate> LiveTranscriber::add(const float* chunk, size_t n) {
 
 std::vector<LiveUpdate> LiveTranscriber::finish() {
   std::vector<LiveUpdate> out;
+  call_ = calls_++;
+  if (revise_) collect(out, call_);
   if (inSpeech_) {
     timings_.back().closedBy = "stop";
     endSegment(out);
@@ -1229,6 +1238,21 @@ std::vector<LiveUpdate> LiveTranscriber::finish() {
 void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>& out) {
   const size_t at = fed_;
   fed_ += n;
+  // The open window (revise) keeps every sample from its start. Once a frame
+  // starts kRevisePause after the last segment's speechEnd, no segment can join
+  // any more, and the window's audio is let go.
+  if (revise_ && winOpen_) {
+    if (!inSpeech_ &&
+        (long long)at - (long long)timings_.back().speechEnd >= (long long)kRevisePause) {
+      winOpen_ = false;
+      win_.clear();
+      win_.shrink_to_fit();
+      winSegments_.clear();
+    } else {
+      win_.insert(win_.end(), part, part + n);
+      winMax_ = std::max(winMax_, win_.size());
+    }
+  }
   const double sec = double(n) / kRate;
   double sum = 0, peak = 0;
   for (size_t i = 0; i < n; i++) {
@@ -1293,6 +1317,7 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
     committed_.clear();
     previous_.clear();
     hasPrevious_ = false;
+    if (revise_) openContext_ = context_;  // a window this segment starts decodes with it
     return;
   }
 
@@ -1388,6 +1413,8 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
   // A segment with little speech is a cough or a click, unless a draft already
   // showed words: then the final decode settles it (the speech of a quiet
   // microphone may stay under the threshold).
+  std::string shown;          // revise: the segment's text as the client has it now
+  bool decodedFinal = false;  // it got a final decode
   if (speechSec_ >= kMinSpeechSec || (keepShownWords() && shownWords_)) {
     CtcOutput r;
     const auto finalWords = recognize(kFinalBeam, &r);
@@ -1413,6 +1440,8 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
       levelLearned = true;
     }
     out.push_back({segmentId_, std::move(text), true});
+    shown = out.back().text;
+    decodedFinal = true;
     for (const auto& w : words) context_.push_back(normalizeLmWord(w));
     if (context_.size() > 2) context_.erase(context_.begin(), context_.end() - 2);
   } else if (hasPrevious_) {
@@ -1422,6 +1451,9 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
   }
   t.decoded = std::chrono::steady_clock::now();
   t.levelEst = levelEst;
+  // Revise: after the final text is out, the window rule (segment_ still holds the
+  // segment's audio); the live path does not wait for the worker.
+  if (revise_ && !closed_) windowOnClose(t, shown, decodedFinal);
   shownWords_ = false;
   lastShown_.clear();
   segment_.clear();
@@ -1436,6 +1468,281 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
 std::string LiveTranscriber::display(const std::vector<std::string>& words,
                                      bool lastIsDraft) const {
   return decoder_.display(words, context_, lastIsDraft);
+}
+
+// ---------------------------------------------------------------- revise worker
+// (engine.h, kReviseBeam.) Threads: the live path (add, finish, stop, cancel, the
+// drains and the accessors: one thread, the caller's) and the worker. Everything
+// both touch is under mu_: queue_, inFlight_, stopping_, workerRunning_, ready_,
+// lastText_, log_ and stats_. The worker reads model_, decoder_, rescorer_ and
+// hotwords_, which nothing changes after the constructor, and reviseBeam_, set
+// before it starts; it calls model_.run (the same ONNX Runtime session as the live
+// path, at the same time), decoder_.decode, rescorer_->rescore and
+// decoder_.display with the window's own context, all const but model_.run, whose
+// state (OrtState) is not changed after it is built. It never calls display() of
+// this class, which reads context_.
+
+void LiveTranscriber::enableRevise(int beam, bool singleSegments) {
+  if (revise_) return;
+  if (fed_ || calls_) throw std::logic_error("enableRevise: after audio went in");
+  reviseBeam_ = beam;
+  reviseSingle_ = singleSegments;
+  worker_ = std::thread([this] { reviseLoop(); });
+  revise_ = true;
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_.wait(lock, [this] { return workerRunning_; });
+}
+
+bool LiveTranscriber::workerStarted() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return workerRunning_;
+}
+
+bool LiveTranscriber::decodingNow() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return inFlight_;
+}
+
+size_t LiveTranscriber::queueLength() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return queue_.size() + (inFlight_ ? 1 : 0);
+}
+
+ReviseStats LiveTranscriber::reviseStats() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return stats_;
+}
+
+std::vector<Revision> LiveTranscriber::revisions() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return log_;
+}
+
+// Under mu_: moves what the worker finished to [out], whole revisions in order.
+void LiveTranscriber::take(std::vector<LiveUpdate>& out, int call) {
+  for (auto& [window, u] : ready_) {
+    if (u.revisedLast) {
+      log_[size_t(window)].delivered = call;
+      stats_.sent++;
+    }
+    out.push_back(std::move(u));
+  }
+  ready_.clear();
+}
+
+void LiveTranscriber::collect(std::vector<LiveUpdate>& out, int call) {
+  std::lock_guard<std::mutex> lock(mu_);
+  take(out, call);
+}
+
+// Segment t just closed, and the client shows [shown] for it.
+void LiveTranscriber::windowOnClose(const SegmentTiming& t, const std::string& shown, bool decoded) {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    lastText_[t.segment] = shown;
+  }
+  bool join = false;
+  if (winOpen_ && t.segment >= 2) {
+    const SegmentTiming& prev = timings_[size_t(t.segment) - 2];  // the window's last segment
+    const long long pause = (long long)t.speechStart - (long long)prev.speechEnd;
+    const long long span = (long long)t.end - (long long)winStart_;
+    join = pause < (long long)kRevisePause && span <= (long long)kReviseWindow;
+  }
+  if (join) {
+    // win_ already holds every sample up to t.end (step() keeps them before this).
+    winSegments_.push_back(t.segment);
+    queueWindow();
+    return;
+  }
+  winOpen_ = true;
+  win_.assign(segment_.begin(), segment_.end());  // the stream from t.end - t.samples to t.end
+  winStart_ = t.end - t.samples;
+  winSegments_.assign(1, t.segment);
+  winContext_ = openContext_;
+  winMax_ = std::max(winMax_, win_.size());
+  if (reviseSingle_ && decoded) queueWindow();
+}
+
+void LiveTranscriber::queueWindow() {
+  ReviseJob job;
+  job.segments = winSegments_;
+  job.audio = win_;  // a copy: the window may grow while the worker decodes this one
+  job.context = winContext_;
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    job.window = int(log_.size());
+    Revision r;
+    r.window = job.window;
+    r.segments = job.segments;
+    r.samples = job.audio.size();
+    r.queuedCall = call_;
+    r.queued = now;
+    log_.push_back(std::move(r));
+    queue_.push_back(std::move(job));
+    stats_.queued++;
+    stats_.queueMax = std::max(stats_.queueMax, queue_.size() + (inFlight_ ? 1 : 0));
+  }
+  wake_.notify_one();
+}
+
+std::string LiveTranscriber::reviseDecode(const ReviseJob& job) const {
+  CtcOutput r = model_.run(job.audio.data(), job.audio.size());
+  if (r.frames == 0) return {};
+  std::vector<std::string> words;
+  for (auto& w : util::split(decoder_.decode(r, reviseBeam_, hotwords_, job.context), ' '))
+    if (!w.empty()) words.push_back(std::move(w));
+  if (rescorer_) words = rescorer_->rescore(r, std::move(words));
+  // The words written before the window, as the live path had them when its first
+  // segment opened (letter names after a numbering word said before a pause).
+  return decoder_.display(words, job.context, false);
+}
+
+void LiveTranscriber::reviseLoop() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    workerRunning_ = true;
+  }
+  idle_.notify_all();
+  while (true) {
+    ReviseJob job;
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+      if (stopping_) break;
+      job = std::move(queue_.front());
+      queue_.pop_front();
+      inFlight_ = true;
+    }
+    std::string text, error;
+    bool ok = false;
+    const auto t0 = std::chrono::steady_clock::now();
+#ifdef OTZARIA_VOICE_TEST_BUILD
+    // Test builds only: a slow machine, for the tests of the wait at the end.
+    if (const auto delay = platform::env("OTZARIA_VOICE_TEST_REVISE_DELAY_MS"); !delay.empty())
+      std::this_thread::sleep_for(std::chrono::milliseconds(atoi(delay.c_str())));
+#endif
+    try {
+      text = reviseDecode(job);
+      ok = true;
+    } catch (const std::exception& ex) {
+      error = ex.what();
+    } catch (...) {
+      error = "unknown exception";
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      inFlight_ = false;
+      Revision& r = log_[size_t(job.window)];
+      r.started = t0;
+      r.ended = t1;
+      r.decodeNs = int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+      stats_.decodeMaxNs = std::max(stats_.decodeMaxNs, r.decodeNs);
+      r.text = text;
+      r.error = error;
+      if (!ok) {
+        stats_.failed++;
+      } else if (stopping_) {
+        r.dropped = true;
+        stats_.dropped++;
+      } else {
+        r.decoded = true;
+        // The segments' last text as the client joins it (non-empty ones, by spaces).
+        std::string last;
+        for (int s : job.segments) {
+          const auto it = lastText_.find(s);
+          if (it != lastText_.end() && !it->second.empty()) last += (last.empty() ? "" : " ") + it->second;
+        }
+        if (text != last) {
+          r.sent = true;
+          // The emptied segments first and the text last, so that a client that
+          // joins the segments never shows the window's text twice.
+          const int count = int(job.segments.size());
+          for (size_t i = 1; i < job.segments.size(); i++) {
+            const int s = job.segments[i];
+            lastText_[s].clear();
+            ready_.push_back({job.window, LiveUpdate{s, std::string(), true, true, false, 0}});
+          }
+          const int first = job.segments.front();
+          lastText_[first] = text;
+          ready_.push_back({job.window, LiveUpdate{first, text, true, true, true, count}});
+        }
+      }
+    }
+    idle_.notify_all();
+  }
+  idle_.notify_all();
+}
+
+std::vector<LiveUpdate> LiveTranscriber::drainRevisions() {
+  std::vector<LiveUpdate> out;
+  if (!revise_) return out;
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_.wait(lock, [this] { return stopping_ || (queue_.empty() && !inFlight_); });
+  take(out, -1);
+  return out;
+}
+
+std::vector<LiveUpdate> LiveTranscriber::drainRevisionsFor(std::chrono::milliseconds wait, bool& idle) {
+  std::vector<LiveUpdate> out;
+  idle = true;
+  if (!revise_) return out;
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_.wait_for(lock, wait, [this] {
+    return stopping_ || !ready_.empty() || (queue_.empty() && !inFlight_);
+  });
+  take(out, -1);
+  idle = stopping_ || (queue_.empty() && !inFlight_);
+  return out;
+}
+
+void LiveTranscriber::stopWorker() {
+  const auto t0 = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    stopInfo_.decoding = inFlight_;
+    stopInfo_.queue = queue_.size() + (inFlight_ ? 1 : 0);
+    stopping_ = true;
+    // Thrown away: the windows still waiting, and finished ones no call returned.
+    for (const auto& job : queue_) log_[size_t(job.window)].dropped = true;
+    stats_.dropped += queue_.size();
+    for (const auto& [window, u] : ready_)
+      if (u.revisedLast) {
+        log_[size_t(window)].dropped = true;
+        stats_.dropped++;
+      }
+    queue_.clear();
+    ready_.clear();
+  }
+  wake_.notify_all();
+  if (worker_.joinable()) worker_.join();
+  stopInfo_.joinNs = int64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+  stopInfo_.joined = !worker_.joinable();
+}
+
+void LiveTranscriber::stopRevising() {
+  if (closed_) return;
+  closed_ = true;
+  if (revise_) stopWorker();
+  else stopInfo_.joined = true;  // no worker to join
+}
+
+std::vector<LiveUpdate> LiveTranscriber::stop() {
+  call_ = calls_++;
+  stopRevising();
+  std::vector<LiveUpdate> out;
+  if (inSpeech_) {
+    timings_.back().closedBy = "stop";
+    endSegment(out);
+  }
+  return out;
+}
+
+void LiveTranscriber::cancel() {
+  call_ = calls_++;
+  stopRevising();
 }
 
 }  // namespace voice

@@ -97,6 +97,10 @@ void expect(const char* name, const char* ends, bool keepShown, const Result& r,
 
 voice::LiveUpdate draft(int seg, const char* text) { return {seg, text, false}; }
 voice::LiveUpdate final_(int seg, const char* text) { return {seg, text, true}; }
+// A revised update (the revise worker's): [count] > 0 on a revision's last one.
+voice::LiveUpdate revised(int seg, const char* text, int count = 0) {
+  return {seg, text, true, true, count > 0, count};
+}
 
 struct Expected {
   std::string reason;
@@ -176,6 +180,38 @@ void cases() {
         {{6250, {draft(1, "מילה")}}, {6500, {draft(1, "מילה")}}, {9000, {final_(1, "")}}},
         {{6000, 9000}}, {"silence", 10500, 10520}, {"no_speech", 10500, 10520}, kTimeLimit,
         kTimeLimit);
+  // 12. A revision of two closed segments 1 s after the second closed: it is no
+  //     new speech, so the search still ends 1.5 s after the last sentence (at
+  //     3.5 s, not at 4.5 s), in both behaviours.
+  check("12 a revision after two sentences",
+        {{1000, {draft(1, "שלום")}}, {1500, {final_(1, "שלום")}}, {1800, {draft(2, "עולם")}},
+         {2000, {final_(2, "עולם")}}, {3000, {revised(2, ""), revised(1, "שלום עולם", 2)}}},
+        {{900, 1500}, {1700, 2000}}, {"silence", 3500, 3520}, {"silence", 3500, 3520}, kTimeLimit,
+        kTimeLimit);
+  // 13. A revision names a segment that never sent an update (too short, no
+  //     draft): nothing was heard, and it stays so. The search ends for no speech
+  //     at 8 s (not 1.5 s after the revision), and the Word editor at 30 s (not
+  //     at the time limit, as after an update that counts).
+  check("13 a revision of a segment never sent", {{3000, {revised(2, ""), revised(1, "", 2)}}},
+        {}, {"no_speech", 8000, 8020}, {"no_speech", 8000, 8020}, {"no_speech", 30000, 30020},
+        {"no_speech", 30000, 30020});
+  // 14. A revision and the next segment's draft in one turn: only the draft
+  //     counts (the sentence is open again, so no end after silence).
+  check("14 a revision and a draft in one turn",
+        {{1000, {draft(1, "שלום")}}, {1500, {final_(1, "שלום")}}, {1800, {draft(2, "עולם")}},
+         {2000, {final_(2, "עולם")}}, {2600, {revised(2, ""), revised(1, "שלום עולם", 2), draft(3, "טוב")}},
+         {5000, {final_(3, "טוב")}}},
+        {{900, 1500}, {1700, 2000}, {2500, 5000}}, {"silence", 6500, 6520}, {"silence", 6500, 6520},
+        kTimeLimit, kTimeLimit);
+  // 15. The same turn the other way round (never sent so: a revision goes out
+  //     first), the revision last: still only the draft counts. With the old
+  //     behaviour the turn's last update decided whether the sentence was done.
+  check("15 a draft and then a revision in one turn",
+        {{1000, {draft(1, "שלום")}}, {1500, {final_(1, "שלום")}}, {1800, {draft(2, "עולם")}},
+         {2000, {final_(2, "עולם")}}, {2600, {draft(3, "טוב"), revised(2, ""), revised(1, "שלום עולם", 2)}},
+         {5000, {final_(3, "טוב")}}},
+        {{900, 1500}, {1700, 2000}, {2500, 5000}}, {"silence", 6500, 6520}, {"silence", 6500, 6520},
+        kTimeLimit, kTimeLimit);
 }
 
 // keepShown false against the old code on random sequences: the same end at

@@ -37,13 +37,18 @@ class DictationState {
       : started_(started), lastUpdate_(started), maxDuration_(maxDuration), autoEnd_(autoEnd),
         keepShown_(keepShown) {}
 
-  // One turn of the transcriber, in the order it sent them.
+  // One turn of the transcriber, in the order it sent them. A revised update
+  // (the revise worker's new text for segments that closed) is no speech and no
+  // sentence: it changes nothing here, whatever segment it names.
   void onUpdates(const std::vector<voice::LiveUpdate>& ups, Clock::time_point now) {
-    if (ups.empty()) return;
+    const voice::LiveUpdate* last = nullptr;
+    for (const auto& u : ups)
+      if (!u.revised) last = &u;
+    if (!last) return;
     if (!keepShown_) {
       lastUpdate_ = now;
       heard_ = true;
-      sentenceDone_ = ups.back().isFinal;
+      sentenceDone_ = last->isFinal;
       return;
     }
     // Without an end after silence (the Word editor) any update is "heard", as
@@ -51,6 +56,7 @@ class DictationState {
     // turn) must not let it end for lack of speech where it did not.
     if (!autoEnd_.afterSilence.count()) heard_ = true;
     for (const auto& u : ups) {
+      if (u.revised) continue;
       // The transcriber sends one final per segment and drafts only for the
       // open one; anything after a segment's final is ignored.
       if (closed_.count(u.segment)) continue;

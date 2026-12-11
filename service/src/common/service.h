@@ -40,7 +40,7 @@ bool running();
 void handoffFailed();
 
 // --eval <manifest.jsonl> <out.jsonl>: offline and live-simulated transcripts.
-int evaluate(const platform::Path& manifest, const platform::Path& out);
+int evaluate(const platform::Path& manifest, const platform::Path& out, bool revise = false);
 
 // --vocalize <models> <text.txt> <out.txt> [--marks]: each line of the text
 // with nikud added (lexicon and diacritizer; [models] is any folder holding
@@ -78,10 +78,18 @@ void touchEngine();
 // update. [alive] returning false aborts at once (the listener went away).
 // Returns why it ended: stopped | cancelled | time_limit | gone | silence |
 // no_speech.
+// [revise]: closed segments are decoded again in the background (engine.h,
+// kReviseBeam), and [sink] also receives their revised updates. After a stop or
+// an end after silence it then waits for the revisions on their way, kReviseDrain
+// at most and one decode more. After time_limit it does not wait for them (the
+// Word editor starts its next recording when this one ends): what is ready goes
+// out, and the worker is stopped before the last segment's final decode, so only a
+// decode that was already running is waited for. A cancel waits for such a decode
+// too.
 std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords,
                           const std::vector<std::string>& context,
                           const std::function<void(const std::vector<voice::LiveUpdate>&)>& sink,
                           const std::function<bool()>& alive, const std::function<void()>& onReady,
-                          std::chrono::seconds maxDuration, AutoEnd autoEnd = {});
+                          std::chrono::seconds maxDuration, AutoEnd autoEnd = {}, bool revise = false);
 
 }  // namespace service
