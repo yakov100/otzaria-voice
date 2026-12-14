@@ -18,6 +18,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <psapi.h>  // --eval only: GetProcessMemoryInfo
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -55,7 +56,7 @@
 
 namespace service {
 
-const char* kVersion = "2.5.8";
+const char* kVersion = "2.5.9";
 const char* kServiceId = "com.yaakovisrael.voice-search";
 
 namespace {
@@ -66,6 +67,10 @@ namespace {
 // microphone is already open meanwhile, so only the first text comes later.
 constexpr auto kUnloadAfter = std::chrono::minutes(5);
 constexpr auto kMaxSession = std::chrono::seconds(100);  // fetchStream caps a request at 120s
+// After a dictation with revise ends, the longest wait for the revisions on their
+// way (a decode already running then is still waited for, its result thrown away).
+// In EXP-2026-029 the longest such wait was 2.96 s.
+constexpr auto kReviseDrain = std::chrono::seconds(5);
 
 #if defined(_WIN32)
 const char* kPlatform = "windows";
@@ -275,6 +280,14 @@ Engine& loadEngine() {
         voice::PhraseRescorer::loadWordSounds({packDir / "phrases" / "word_sounds.tsv",
                                                packDir.parent_path() / "personal_words.tsv"}));
   engine = std::move(e);
+  // The settings as JSON at the end of the line, so that a measurement can
+  // prove which ones a run had (otzaria-stt quickwins/recheck_meta.py).
+  char vadMin[32];
+  snprintf(vadMin, sizeof vadMin, "%g", voice::vadMin());
+  const std::string settings = "{\"packDir\":" + json::quote(platform::toUtf8(packDir)) +
+                               ",\"vadMin\":" + vadMin +
+                               ",\"keepShown\":" + (voice::keepShownWords() ? "1" : "0") +
+                               ",\"level\":" + std::to_string(voice::levelRule()) + "}";
   platform::log("engine loaded in " +
                 std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
                                    std::chrono::steady_clock::now() - t0)
@@ -283,7 +296,8 @@ Engine& loadEngine() {
                 std::to_string(engine->phrases->size()) + ", sounded phrases " +
                 std::to_string(engine->rescorer ? engine->rescorer->sounded() : 0) +
                 ", word sounds " +
-                std::to_string(engine->rescorer ? engine->rescorer->wordSounds() : 0));
+                std::to_string(engine->rescorer ? engine->rescorer->wordSounds() : 0) +
+                ", settings " + settings);
   return *engine;
 }
 
@@ -321,6 +335,11 @@ void dictate(Socket s, const Request& req) {
   std::set<std::string> hotwords;
   std::vector<std::string> context;
   AutoEnd autoEnd;
+  // "revise": true asks for revised updates of closed segments (engine.h,
+  // kReviseBeam). Only a client that asks gets them: one that writes each segment
+  // once and never returns to it would lose words when a revision moves a window's
+  // text to its first segment.
+  bool revise = false;
   if (!req.body.empty()) {
     try {
       auto b = json::parse(req.body);
@@ -338,16 +357,21 @@ void dictate(Socket s, const Request& req) {
         for (auto& w : b["context"].arr())
           if (w.kind == json::Value::String) context.push_back(voice::normalizeLmWord(w.str()));
       if (context.size() > 2) context.erase(context.begin(), context.end() - 2);
+      revise = b["revise"].kind == json::Value::Bool && b["revise"].b;
     } catch (...) {
       respond(s, 400, errorBody("bad_request", "body must be JSON"));
       return;
     }
   }
+#ifdef __ANDROID__
+  revise = false;  // not measured on a phone: a second decode beside the live one
+#endif
   // The two plugins ask for different automatic ends (search: 1500 / 8000;
   // the Word editor: 0 / 30000), so this line tells their dictations apart.
   platform::log("dictation request: end after silence " + std::to_string(autoEnd.afterSilence.count()) +
                 " ms, no speech " + std::to_string(autoEnd.noSpeech.count()) + " ms, hotwords " +
-                std::to_string(hotwords.size()) + ", context words " + std::to_string(context.size()));
+                std::to_string(hotwords.size()) + ", context words " + std::to_string(context.size()) +
+                ", revise " + (revise ? "1" : "0"));
   // The microphone opens first, so nothing said while the model loads is lost.
   Microphone mic;
   std::string micError;
@@ -369,10 +393,17 @@ void dictate(Socket s, const Request& req) {
     alive = sendAll(s, std::string(size) + data + "\r\n");
   };
   auto sendUpdates = [&](const std::vector<voice::LiveUpdate>& ups) {
-    for (auto& u : ups)
+    for (auto& u : ups) {
+      // A revision: "revised" on each of its updates; its last one (the window's
+      // first segment, with the whole text) also says how many they were.
+      std::string more;
+      if (u.revised) more = ",\"revised\":true";
+      if (u.revised && u.revisedLast)
+        more += ",\"revisedLast\":true,\"revisedCount\":" + std::to_string(u.revisedCount);
       line("{\"type\":\"update\",\"segment\":" + std::to_string(u.segment) +
            ",\"text\":" + json::quote(u.text) + ",\"final\":" + (u.isFinal ? "true" : "false") +
-           "}");
+           more + "}");
+    }
   };
   line("{\"type\":\"listening\"}");
 
@@ -380,7 +411,7 @@ void dictate(Socket s, const Request& req) {
   try {
     reason = recognizeLive(
         mic, hotwords, context, sendUpdates, [&] { return alive && !clientGone(s); },
-        [&] { line("{\"type\":\"ready\"}"); }, kMaxSession, autoEnd);
+        [&] { line("{\"type\":\"ready\"}"); }, kMaxSession, autoEnd, revise);
     if (reason == "gone") alive = false;
   } catch (const std::exception& ex) {
     platform::log(std::string("dictation error: ") + ex.what());
@@ -882,7 +913,7 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
                           const std::vector<std::string>& context,
                           const std::function<void(const std::vector<voice::LiveUpdate>&)>& sink,
                           const std::function<bool()>& alive, const std::function<void()>& onReady,
-                          std::chrono::seconds maxDuration, AutoEnd autoEnd) {
+                          std::chrono::seconds maxDuration, AutoEnd autoEnd, bool revise) {
   using Clock = std::chrono::steady_clock;
   const auto ms = [](Clock::time_point a, Clock::time_point b) {
     return long(std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count());
@@ -891,10 +922,10 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
   Engine& e = loadEngine();
   const long loadMs = ms(opened, Clock::now());
   voice::LiveTranscriber live(*e.model, *e.decoder, hotwords, context, e.rescorer.get());
+  if (revise) live.enableRevise();
   onReady();
   const auto started = Clock::now();
-  auto lastUpdate = started;
-  bool heard = false, sentenceDone = false;
+  DictationState state(started, maxDuration, autoEnd, voice::keepShownWords());
   // Timing of the live path, one summary line per dictation in service.log:
   // where a slow one lost its time (engine load, a long decode, a final pass).
   long firstTextMs = -1, decodeMax = 0, finalMax = 0;
@@ -905,9 +936,13 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
     const long d = ms(t, Clock::now());
     decodeMax = std::max(decodeMax, d);
     if (d > 250) slowDecodes++;  // longer than the draft interval: the mic backs up
-    if (!ups.empty() && firstTextMs < 0) firstTextMs = ms(started, Clock::now());
-    // A turn may close a segment and then draft the next one.
-    const auto f = std::count_if(ups.begin(), ups.end(), [](const auto& u) { return u.isFinal; });
+    // (A revision is never the first text: it follows its segments' finals.)
+    if (firstTextMs < 0 && std::any_of(ups.begin(), ups.end(), [](const auto& u) { return !u.revised; }))
+      firstTextMs = ms(started, Clock::now());
+    // A turn may close a segment and then draft the next one. A revision is not
+    // a sentence of its own.
+    const auto f = std::count_if(ups.begin(), ups.end(),
+                                 [](const auto& u) { return u.isFinal && !u.revised; });
     if (f) {
       finals += int(f);
       finalMax = std::max(finalMax, d);
@@ -926,14 +961,18 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
   auto send = [&](const std::vector<voice::LiveUpdate>& ups) {
     const auto now = Clock::now();
     for (const auto& u : ups) {
-      if (!firstSegment && !u.text.empty()) {
+      if (!firstSegment && !u.text.empty() && !u.revised) {
         firstSegment = u.segment;
         firstSent = now;
       }
-      if (u.isFinal) finalSent[u.segment] = now;
+      if (u.isFinal && !u.revised) finalSent[u.segment] = now;
     }
     sink(ups);
   };
+  // Revise: the wait for revisions after the end (-1: there was none) and how
+  // it ended.
+  long drainMs = -1;
+  std::string drainEnd;
   auto summary = [&](const std::string& why) {
     // Stream positions as times. The microphone hands over audio when a chunk
     // fills; the earliest any chunk reached the loop, against its place in the
@@ -967,29 +1006,50 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
                   ", slowest decode " + std::to_string(decodeMax) + " ms, final pass max " +
                   std::to_string(finalMax) + " ms, decodes over 250 ms " +
                   std::to_string(slowDecodes) + ", audio " + audio + ", ended " + why);
+    if (live.reviseEnabled()) {
+      // Counts only, never text: windows queued for the worker, revisions that
+      // went out, windows thrown away at the end, the longest queue.
+      const auto rs = live.reviseStats();
+      platform::log("dictation revise: windows " + std::to_string(rs.queued) + ", revisions sent " +
+                    std::to_string(rs.sent) + ", dropped " + std::to_string(rs.dropped) +
+                    ", failed " + std::to_string(rs.failed) + ", queue max " +
+                    std::to_string(rs.queueMax) +
+                    (drainMs < 0 ? std::string(", no wait at the end")
+                                 : ", wait at the end " + std::to_string(drainMs) + " ms") +
+                    (drainEnd.empty() ? "" : " (" + drainEnd + ")") + ", stopping the worker " +
+                    std::to_string(live.stopInfo().joinNs / 1000000) + " ms, slowest window decode " +
+                    std::to_string(rs.decodeMaxNs / 1000000) + " ms");
+    }
     if (chunks.empty()) return;
-    // One line per segment that got text: its length, the lag when its last
-    // frame reached the engine, and the final text's time after speech ended.
+    // One line per closed segment: its length, the lag when its last frame
+    // reached the engine, the final text's time after speech ended, its levels
+    // (speech RMS, peak, noise floor at open and close, highest threshold) and
+    // its draft against its final in words. No dictated text.
     for (const auto& t : timings) {
-      if (!t.end || !t.hasText) continue;
+      if (!t.end) continue;
       const auto sent = finalSent.find(t.segment);
-      char line[256];
+      const char* outcome = t.hasText                ? ""
+                            : t.erasedShown          ? ", erased after showing words"
+                            : t.erasedAfterEmpty     ? ", erased, nothing shown"
+                                                     : ", nothing sent";
+      char line[640];
       snprintf(line, sizeof line,
                "segment %d: %.1f s, closed by %s, lag at close %ld ms, final text %ld ms after "
-               "speech, final decode %ld ms, drafts %d (skipped %d)",
+               "speech, final decode %ld ms, drafts %d (skipped %d), level rms %.3f peak %.2f "
+               "floor %.4f-%.4f threshold max %.4f, frame peak %.4f estimate %.4f absolute %.4f, "
+               "words shown %d last %d final %d%s%s%s",
                t.segment, double(t.samples) / Microphone::kSampleRate, t.closedBy,
                ms(cameIn(t.end), t.closing),
                sent == finalSent.end() ? -1L : ms(spoken(t.speechEnd), sent->second),
-               ms(t.closing, t.decoded), t.drafts, t.skipped);
+               ms(t.closing, t.decoded), t.drafts, t.skipped, t.speechRms, t.peak, t.floorAtOpen,
+               t.floorAtClose, t.maxThreshold, t.framePeak, t.levelEst, t.absThreshold, t.shownMax,
+               t.lastShown, t.finalWords, outcome,
+               t.finalShorter ? ", final shorter" : "", t.finalDifferent ? ", final different" : "");
       platform::log(line);
     }
   };
   auto take = [&](const std::vector<voice::LiveUpdate>& ups) {
-    if (!ups.empty()) {
-      lastUpdate = std::chrono::steady_clock::now();
-      heard = true;
-      sentenceDone = ups.back().isFinal;
-    }
+    state.onUpdates(ups, Clock::now());
     send(ups);
   };
   std::string reason = "stopped";
@@ -997,24 +1057,17 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
     if (cancelRequested) {
       // The open segment gets no final decode: what the client shows of it
       // stays a draft. The log says whether a new dictation took over.
+      live.cancel();  // revise: nothing more comes from the worker
       summary(replacing ? "cancelled (replaced by a new dictation)" : "cancelled");
       return "cancelled";
     }
     if (stopRequested) break;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - started > maxDuration) {
-      reason = "time_limit";
-      break;
-    }
-    if (autoEnd.afterSilence.count() && sentenceDone && now - lastUpdate > autoEnd.afterSilence) {
-      reason = "silence";
-      break;
-    }
-    if (autoEnd.noSpeech.count() && !heard && now - started > autoEnd.noSpeech) {
-      reason = "no_speech";
+    if (auto why = state.endReason(Clock::now(), live.inSpeech()); !why.empty()) {
+      reason = why;
       break;
     }
     if (!alive()) {
+      live.cancel();
       summary("gone");
       return "gone";
     }
@@ -1036,7 +1089,37 @@ std::string recognizeLive(Microphone& mic, const std::set<std::string>& hotwords
     rest.insert(rest.end(), c.begin(), c.end());
   }, false);
   if (!rest.empty()) send(timed([&] { return live.add(rest.data(), rest.size()); }));
+  // After time_limit with revise there is no wait for revisions: the Word editor
+  // starts its next recording when this one ends, and every second until then is
+  // a second it does not hear. So what the worker already finished goes out, and
+  // it is stopped before the last segment's final decode (which then queues
+  // nothing): only a decode that was already running is waited for. (Outside
+  // timed(): that wait is not the live path's.)
+  const bool noWait = live.reviseEnabled() && reason == "time_limit";
+  if (noWait) {
+    bool idle = false;
+    send(live.drainRevisionsFor(std::chrono::milliseconds(0), idle));
+    live.stopRevising();
+    drainEnd = "none after time_limit";
+  }
   send(timed([&] { return live.finish(); }));
+  if (live.reviseEnabled() && !noWait) {
+    // The revisions on their way. The microphone is already stopped, and the
+    // client waits for "end": in turns of 100 ms, so that a cancel, a client that
+    // left and the limit are seen.
+    const auto from = Clock::now();
+    bool idle = false;
+    while (!idle) {
+      if (cancelRequested) drainEnd = "cut by a cancel";
+      else if (!alive()) drainEnd = "the client left";
+      else if (Clock::now() - from >= kReviseDrain) drainEnd = "cut at the limit";
+      if (!drainEnd.empty()) break;
+      send(live.drainRevisionsFor(std::chrono::milliseconds(100), idle));
+    }
+    // Whatever still waits is thrown away; a decode that is running is waited for.
+    live.stopRevising();
+    drainMs = ms(from, Clock::now());
+  }
   summary(reason);
   return reason;
 }
@@ -1207,10 +1290,68 @@ void postQuit() {
   closeSocket(s);
 }
 
-// --eval <manifest.jsonl> <out.jsonl>: offline (voice::kFinalBeam) and live-simulated
-// transcripts for each recording, for tool/voice_eval/metrics.py.
-int evaluate(const platform::Path& manifest, const platform::Path& outPath) {
+namespace {
+
+using EvalClock = std::chrono::steady_clock;
+
+int64_t evalNs(EvalClock::duration d) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+}
+
+// The process's peak working set so far, in MB (2^20 bytes); -1 where it is not read.
+double evalPeakMemoryMB() {
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+    return double(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
+#endif
+  return -1;
+}
+
+}  // namespace
+
+// --eval <manifest.jsonl> <out.jsonl> [--revise]: offline (voice::kFinalBeam) and
+// live-simulated transcripts for each recording, for tool/voice_eval/metrics.py.
+// The live path is fed 0.1 s in each call. With OTZARIA_EVAL_REPLAY=1 it is fed as
+// the service feeds it, on a virtual clock: chunk k (0.1 s) "arrives" when its audio
+// ends; a call starts when the call before it returned, or when the next chunk
+// arrives if that is later, takes every chunk that has arrived by then, and returns
+// after the time it really took. So a long decode is followed by a larger call, as
+// in the service, and the text can change from one run to the next.
+// Every row also has "replay"; "calls", "live_compute_ms" and "max_call_samples" (the
+// calls to the live path, the time they took together, and the largest one);
+// "first_final", each segment's first final text from the live path (empty ones too),
+// with the virtual clock when its call returned ("at_ms", replay) and where its speech
+// ended in the recording ("speech_end_ms"); "revise_windows", the worker's log;
+// "peak_mb", the process's peak memory so far (it never falls from row to row, and
+// the offline decode of the whole recording is in it); and, in replay:
+//   - "finish_return_ms", the virtual clock when finish() returned;
+//   - for each window, on the virtual clock: "release_virtual_ms" (the call that queued
+//     it returned; the worker really starts a little earlier, inside that call),
+//     "end_virtual_ms" (its decode starts at its release or when the decode before it
+//     ended, and takes the time it really took) and, if it was decoded (sent or not:
+//     for one that was not sent, this is when its text would have come),
+//     "delivered_call" (the first call that starts at or after its end; -1 after the
+//     last call), "delivered_virtual_ms" (that call's start) and
+//     "delivered_return_virtual_ms" (that call's return: when the client has the
+//     revision); after the last call both are its end or finish()'s return, the later.
+//     A segment's text is stable, as EXP-2026-029 scored it, at the latest
+//     "delivered_return_virtual_ms" of the windows that hold it, or at its
+//     "first_final" "at_ms" when no window holds it;
+//   - "drain_virtual_ms", how long after finish() returned the last decode ended (0 if
+//     all had ended by then);
+//   - "hyp_live_5s", the text when only the revisions that ended within 5 s of finish()
+//     are written. The service's wait has the same limit; it checks it once every
+//     0.1 s, so there a revision that ends up to 0.1 s later is still sent.
+// --revise: the live path runs with the revise worker (engine.h, kReviseBeam), and
+// "hyp_live" is the text after every queued window was decoded (no limit on the
+// wait here, unlike the service). Every row says whether the
+// worker ran ("revise", from the transcriber itself), and gives "drain_ms" (the wait
+// after finish()), "windows_queued", "revisions_sent" and "windows_dropped".
+int evaluate(const platform::Path& manifest, const platform::Path& outPath, bool revise) {
   Engine& e = loadEngine();
+  const bool replay = platform::env("OTZARIA_EVAL_REPLAY") == "1";
+  platform::log(std::string("eval: replay ") + (replay ? "1" : "0") + ", revise " + (revise ? "1" : "0"));
   const platform::Path base = manifest.parent_path();
   std::ifstream in(manifest, std::ios::binary);
 #ifdef _WIN32
@@ -1238,26 +1379,206 @@ int evaluate(const platform::Path& manifest, const platform::Path& outPath) {
       offline = e.decoder->display(text);
     }
     auto t1 = std::chrono::steady_clock::now();
+    // Measurement only: every recording starts cold, as the first dictation
+    // after the service starts (the level estimate otherwise carries over).
+    if (platform::env("OTZARIA_VOICE_LEVEL_RESET") == "1") voice::resetLevelEstimate();
     voice::LiveTranscriber live(*e.model, *e.decoder, {}, {}, e.rescorer.get());
+    if (revise) live.enableRevise();
+    // Each segment's last text ("hyp_live", as the plugin composes it); every update
+    // in the order the calls returned it; and each segment's first final text from
+    // the live path, with the virtual clock when its call returned.
     std::map<int, std::string> segs;
+    std::vector<voice::LiveUpdate> all;
+    struct FirstFinal {
+      std::string text;
+      int64_t atNs = 0;
+    };
+    std::map<int, FirstFinal> firstFinal;
     // Half a second of silence after the end, as when the user stops talking.
     pcm.insert(pcm.end(), 8000, 0.0f);
-    for (size_t o = 0; o < pcm.size(); o += 1600)
-      for (auto& u : live.add(&pcm[o], std::min<size_t>(1600, pcm.size() - o)))
+    const size_t total = pcm.size(), chunk = 1600, chunks = (total + chunk - 1) / chunk;
+    // When chunk k has arrived, in ns (16 samples a ms).
+    const auto arrival = [&](size_t k) {
+      return int64_t(std::min((k + 1) * chunk, total)) * 62500;
+    };
+    std::vector<int64_t> started, returned;  // the virtual clock at each call's start and return
+    int64_t vnow = 0, liveComputeNs = 0;
+    size_t maxCallSamples = 0;
+    const auto call = [&](int64_t vstart, auto&& fn) {
+      const auto a = EvalClock::now();
+      const std::vector<voice::LiveUpdate> ups = fn();
+      const int64_t took = evalNs(EvalClock::now() - a);
+      liveComputeNs += took;
+      vnow = vstart + took;
+      started.push_back(vstart);
+      returned.push_back(vnow);
+      for (const auto& u : ups) {
         segs[u.segment] = u.text;
-    for (auto& u : live.finish()) segs[u.segment] = u.text;
+        if (u.isFinal && !u.revised && !firstFinal.count(u.segment))
+          firstFinal[u.segment] = {u.text, vnow};
+        all.push_back(u);
+      }
+    };
+    for (size_t next = 0; next < chunks;) {
+      size_t upTo = next + 1;  // this call takes the chunks [next, upTo)
+      int64_t vstart = 0;
+      if (replay) {
+        vstart = std::max(vnow, arrival(next));
+        while (upTo < chunks && arrival(upTo) <= vstart) upTo++;
+      }
+      const size_t from = next * chunk, to = std::min(upTo * chunk, total);
+      maxCallSamples = std::max(maxCallSamples, to - from);
+      call(vstart, [&] { return live.add(&pcm[from], to - from); });
+      next = upTo;
+    }
+    call(vnow, [&] { return live.finish(); });
+    const int64_t lastReturn = vnow;
+    const auto d0 = EvalClock::now();
+    for (auto& u : live.drainRevisions()) {
+      segs[u.segment] = u.text;
+      all.push_back(u);
+    }
+    const long long drainMs = evalNs(EvalClock::now() - d0) / 1000000;
+    const auto reviseStats = live.reviseStats();
+    // The worker on the virtual clock.
+    const std::vector<voice::Revision> windows = live.revisions();
+    std::vector<int64_t> windowRelease(windows.size(), -1), windowEnd(windows.size(), -1),
+        windowDelivered(windows.size(), -1), windowDeliveredReturn(windows.size(), -1);
+    std::vector<int> windowDeliveredCall(windows.size(), -2);  // -2: not decoded
+    int64_t drainVirtualNs = 0;
+    {
+      int64_t prevEnd = 0;
+      for (size_t i = 0; i < windows.size(); i++) {
+        const auto& w = windows[i];
+        if (w.ended == EvalClock::time_point{}) continue;  // never decoded
+        windowRelease[i] = w.queuedCall >= 0 && size_t(w.queuedCall) < returned.size()
+                               ? returned[size_t(w.queuedCall)]
+                               : 0;
+        windowEnd[i] = std::max(windowRelease[i], prevEnd) + w.decodeNs;
+        prevEnd = windowEnd[i];
+        drainVirtualNs = std::max(drainVirtualNs, windowEnd[i] - lastReturn);
+        if (w.decoded) {
+          size_t c = 0;
+          while (c < started.size() && started[c] < windowEnd[i]) c++;
+          const bool byCall = c < started.size();
+          const int64_t after = std::max(windowEnd[i], lastReturn);
+          windowDeliveredCall[i] = byCall ? int(c) : -1;
+          windowDelivered[i] = byCall ? started[c] : after;
+          windowDeliveredReturn[i] = byCall ? returned[c] : after;
+        }
+      }
+    }
+    // "hyp_live_5s". The k-th run of revised updates (it ends with revisedLast) is
+    // the k-th window that was sent.
+    std::string streamed5;
+    bool have5 = replay;
+    if (replay) {
+      std::vector<size_t> sentWindows;
+      for (size_t i = 0; i < windows.size(); i++)
+        if (windows[i].sent) sentWindows.push_back(i);
+      std::map<int, std::string> at5;
+      size_t run = 0;
+      for (const auto& u : all) {
+        if (!u.revised) {
+          at5[u.segment] = u.text;
+          continue;
+        }
+        if (run >= sentWindows.size()) {
+          have5 = false;  // more runs than windows sent: not expected
+          break;
+        }
+        const int64_t end = windowEnd[sentWindows[run]];
+        if (end >= 0 && end - lastReturn <= 5000000000LL) at5[u.segment] = u.text;
+        if (u.revisedLast) run++;
+      }
+      if (run != sentWindows.size()) have5 = false;
+      for (auto& [k, text] : at5)
+        if (!text.empty()) streamed5 += (streamed5.empty() ? "" : " ") + text;
+    }
     std::string streamed;
     for (auto& [k, t] : segs)
       if (!t.empty()) streamed += (streamed.empty() ? "" : " ") + t;
     std::string tags = "[";
     for (auto& t : row["tags"].arr()) tags += (tags.size() > 1 ? "," : "") + json::quote(t.str());
     tags += "]";
+    // Draft against final per recording (engine.h, SegmentTiming), and where
+    // each segment that erased shown words sat, with its last draft.
+    int segments = 0, shown = 0, erasedEmpty = 0, erasedShown = 0, shorter = 0, different = 0;
+    long wordsDiff = 0;
+    std::string examples = "[";
+    for (const auto& t : live.timings()) {
+      if (!t.end) continue;
+      segments++;
+      shown += t.shownWords;
+      erasedEmpty += t.erasedAfterEmpty;
+      erasedShown += t.erasedShown;
+      shorter += t.finalShorter;
+      different += t.finalDifferent;
+      if (t.finalWords >= 0) wordsDiff += t.finalWords - t.shownMax;
+      if (t.erasedShown)
+        examples += std::string(examples.size() > 1 ? "," : "") + "{\"segment\":" +
+                    std::to_string(t.segment) + ",\"start\":" + std::to_string(t.speechStart) +
+                    ",\"end\":" + std::to_string(t.end) + ",\"draft\":" + json::quote(t.lastDraft) + "}";
+    }
+    examples += "]";
+    std::map<int, size_t> speechEnd;
+    for (const auto& t : live.timings()) speechEnd[t.segment] = t.speechEnd;
+    std::string firsts = "[";
+    for (const auto& [k, f] : firstFinal)
+      firsts += std::string(firsts.size() > 1 ? "," : "") + "{\"segment\":" + std::to_string(k) +
+                ",\"text\":" + json::quote(f.text) + ",\"at_ms\":" +
+                (replay ? std::to_string(f.atNs / 1000000) : std::string("null")) +
+                ",\"speech_end_ms\":" +
+                (speechEnd.count(k) ? std::to_string(speechEnd[k] / 16) : std::string("null")) + "}";
+    firsts += "]";
+    // A time on the virtual clock, in ms: null without replay, and for what never happened.
+    const auto virtualMs = [&](int64_t ns) {
+      return replay && ns >= 0 ? std::to_string(ns / 1000000) : std::string("null");
+    };
+    std::string windowsJson = "[";
+    for (size_t i = 0; i < windows.size(); i++) {
+      const auto& w = windows[i];
+      std::string ids;
+      for (int id : w.segments) ids += (ids.empty() ? "" : ",") + std::to_string(id);
+      windowsJson += std::string(windowsJson.size() > 1 ? "," : "") + "{\"window\":" +
+                     std::to_string(w.window) + ",\"segments\":[" + ids + "],\"decoded\":" +
+                     (w.decoded ? "true" : "false") + ",\"sent\":" + (w.sent ? "true" : "false") +
+                     ",\"decode_ms\":" + std::to_string(w.decodeNs / 1000000) +
+                     ",\"queued_call\":" + std::to_string(w.queuedCall) +
+                     ",\"release_virtual_ms\":" + virtualMs(windowRelease[i]) +
+                     ",\"end_virtual_ms\":" + virtualMs(windowEnd[i]) +
+                     ",\"delivered_call\":" +
+                     (replay && windowDeliveredCall[i] != -2 ? std::to_string(windowDeliveredCall[i])
+                                                             : std::string("null")) +
+                     ",\"delivered_virtual_ms\":" + virtualMs(windowDelivered[i]) +
+                     ",\"delivered_return_virtual_ms\":" + virtualMs(windowDeliveredReturn[i]) +
+                     ",\"error\":" + json::quote(w.error) + ",\"text\":" + json::quote(w.text) + "}";
+    }
+    windowsJson += "]";
+    char peak[32];
+    snprintf(peak, sizeof peak, "%.2f", evalPeakMemoryMB());
+    const std::string extra =
+        std::string(",\"replay\":") + (replay ? "true" : "false") + ",\"calls\":" +
+        std::to_string(returned.size()) + ",\"live_compute_ms\":" +
+        std::to_string(liveComputeNs / 1000000) + ",\"max_call_samples\":" +
+        std::to_string(maxCallSamples) + ",\"finish_return_ms\":" + virtualMs(lastReturn) +
+        ",\"drain_virtual_ms\":" + virtualMs(drainVirtualNs) +
+        ",\"hyp_live_5s\":" + (have5 ? json::quote(streamed5) : std::string("null")) +
+        ",\"first_final\":" + firsts + ",\"revise_windows\":" + windowsJson + ",\"peak_mb\":" +
+        peak;
     fprintf(out,
-            "{\"id\":%s,\"ref\":%s,\"hyp\":%s,\"hyp_live\":%s,\"ms\":%lld,\"tags\":%s,\"split\":%s}\n",
+            "{\"id\":%s,\"ref\":%s,\"hyp\":%s,\"hyp_live\":%s,\"ms\":%lld,\"tags\":%s,\"split\":%s,"
+            "\"segments\":%d,\"segments_shown\":%d,\"erased_after_empty\":%d,\"erased_shown\":%d,"
+            "\"final_shorter\":%d,\"final_different\":%d,\"words_diff\":%ld,\"erased_examples\":%s,"
+            "\"level_est\":%.4f,\"revise\":%s,\"drain_ms\":%lld,\"windows_queued\":%zu,"
+            "\"revisions_sent\":%zu,\"windows_dropped\":%zu,\"windows_failed\":%zu%s}\n",
             json::quote(row["id"].str()).c_str(), json::quote(row["ref"].str()).c_str(),
             json::quote(offline).c_str(), json::quote(streamed).c_str(),
             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-            tags.c_str(), json::quote(row["split"].str()).c_str());
+            tags.c_str(), json::quote(row["split"].str()).c_str(), segments, shown, erasedEmpty,
+            erasedShown, shorter, different, wordsDiff, examples.c_str(), voice::levelEstimate(),
+            live.reviseEnabled() ? "true" : "false", drainMs, reviseStats.queued, reviseStats.sent,
+            reviseStats.dropped, reviseStats.failed, extra.c_str());
     fflush(out);
   }
   fclose(out);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -14,6 +15,7 @@
 
 #include "../../third_party/onnxruntime_c_api.h"
 #include "json.h"
+#include "letters.h"
 #include "platform.h"
 #include "util.h"
 
@@ -610,14 +612,42 @@ std::string CtcDecoder::decode(const CtcOutput& out, int beamWidth,
   return best ? util::trim(best->text) : "";
 }
 
-std::string CtcDecoder::display(const std::string& text) const {
+std::string CtcDecoder::display(const std::string& text,
+                                const std::vector<std::string>& before) const {
+  std::vector<std::string> words;
+  for (auto& w : util::split(text, ' '))
+    if (!w.empty()) words.push_back(std::move(w));
+  return display(words, before, false);
+}
+
+std::string CtcDecoder::display(const std::vector<std::string>& given,
+                                const std::vector<std::string>& before, bool lastIsDraft) const {
+  // One word per item (a second pass's word may hold a space), but the draft
+  // word as it came: as before letter names were written.
+  std::vector<std::string> words;
+  const bool draft = lastIsDraft && !given.empty();
+  for (size_t i = 0; i + (draft ? 1 : 0) < given.size(); i++)
+    for (auto& w : util::split(given[i], ' '))
+      if (!w.empty()) words.push_back(std::move(w));
+  if (draft) words.push_back(given.back());
   std::string out;
-  for (const auto& w : util::split(text, ' ')) {
-    if (w.empty()) continue;
-    std::string d = lm_.displayOf(lm_.idOf(normalizeLmWord(w)));
-    if (d.empty()) d = restoreFinal(w);
+  auto add = [&](const std::string& d) {
     if (!out.empty()) out += ' ';
     out += d;
+  };
+  const auto written = writeLetterNames(words, before);
+  size_t at = 0;  // the first input word [w] stands for
+  for (size_t i = 0; i < written.size(); i++) {
+    const auto& w = written[i];
+    if (draft && i + 1 == written.size()) {
+      for (size_t k = at; k < at + w.words; k++) add(words[k]);
+    } else if (w.letters) {
+      add(w.text);
+    } else {
+      const std::string d = lm_.displayOf(lm_.idOf(normalizeLmWord(w.text)));
+      add(d.empty() ? restoreFinal(w.text) : d);
+    }
+    at += w.words;
   }
   return out;
 }
@@ -1107,7 +1137,67 @@ constexpr double kSilenceToEnd = 0.6;
 constexpr double kMaxSegment = 15.0;
 constexpr double kPrerollSec = 0.3;
 constexpr double kMinSpeechSec = 0.25;
+
+// Word-level edit distance (insertions, deletions, substitutions).
+size_t wordDistance(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+  std::vector<size_t> d(b.size() + 1);
+  for (size_t j = 0; j <= b.size(); j++) d[j] = j;
+  for (size_t i = 1; i <= a.size(); i++) {
+    size_t diag = d[0];
+    d[0] = i;
+    for (size_t j = 1; j <= b.size(); j++) {
+      const size_t up = d[j];
+      d[j] = std::min({d[j] + 1, d[j - 1] + 1, diag + (a[i - 1] == b[j - 1] ? 0 : 1)});
+      diag = up;
+    }
+  }
+  return d[b.size()];
+}
 }  // namespace
+
+bool keepShownWords() {
+  static const bool value = platform::env("OTZARIA_VOICE_KEEP_SHOWN") != "0";
+  return value;
+}
+
+double vadMin() {
+  static const double value = [] {
+    const auto v = platform::env("OTZARIA_VOICE_VAD_MIN");
+    return v.empty() ? 0.012 : std::max(0.0, atof(v.c_str()));
+  }();
+  return value;
+}
+
+// The level rule (EXP-2026-013). The estimate E is one per process: the largest
+// 20 ms frame RMS of the speaker's recognized speech, starting at kLevelRef.
+namespace {
+constexpr double kLevelRef = 0.10;     // R: from here up the threshold is vadMin()
+constexpr double kLevelRatio = 0.12;   // the absolute threshold = kLevelRatio * E
+constexpr double kLevelFloor = 0.0006; // and never under this
+constexpr double kColdSec = 0.5;       // L2: this much sound above the floor starts cold
+double levelEst = kLevelRef;
+bool levelLearned = false;  // E was set in this process (a recognized segment, or the cold start)
+}  // namespace
+
+int levelRule() {
+  static const int value = [] {
+    const auto v = platform::env("OTZARIA_VOICE_LEVEL");
+    if (v.empty()) return 1;  // the default: L1
+    if (v == "0") return 0;
+    if (v == "1") return 1;
+    if (v == "2") return 2;
+    platform::log("level rule unknown: " + v);
+    return 0;
+  }();
+  return value;
+}
+
+double levelEstimate() { return levelEst; }
+
+void resetLevelEstimate() {
+  levelEst = kLevelRef;
+  levelLearned = false;
+}
 
 LiveTranscriber::LiveTranscriber(CtcModel& model, const CtcDecoder& decoder,
                                  std::set<std::string> hotwords, std::vector<std::string> context,
@@ -1115,8 +1205,15 @@ LiveTranscriber::LiveTranscriber(CtcModel& model, const CtcDecoder& decoder,
     : model_(model), decoder_(decoder), rescorer_(rescorer), hotwords_(std::move(hotwords)),
       context_(std::move(context)) {}
 
+LiveTranscriber::~LiveTranscriber() {
+  if (worker_.joinable()) stopWorker();
+}
+
 std::vector<LiveUpdate> LiveTranscriber::add(const float* chunk, size_t n) {
   std::vector<LiveUpdate> out;
+  call_ = calls_++;
+  // What the revise worker finished before this call goes out first.
+  if (revise_) collect(out, call_);
   constexpr size_t frame = 320;  // 20ms
   draftDue_ = false;
   for (size_t o = 0; o < n; o += frame) step(chunk + o, std::min(frame, n - o), out);
@@ -1129,6 +1226,8 @@ std::vector<LiveUpdate> LiveTranscriber::add(const float* chunk, size_t n) {
 
 std::vector<LiveUpdate> LiveTranscriber::finish() {
   std::vector<LiveUpdate> out;
+  call_ = calls_++;
+  if (revise_) collect(out, call_);
   if (inSpeech_) {
     timings_.back().closedBy = "stop";
     endSegment(out);
@@ -1139,13 +1238,49 @@ std::vector<LiveUpdate> LiveTranscriber::finish() {
 void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>& out) {
   const size_t at = fed_;
   fed_ += n;
+  // The open window (revise) keeps every sample from its start. Once a frame
+  // starts kRevisePause after the last segment's speechEnd, no segment can join
+  // any more, and the window's audio is let go.
+  if (revise_ && winOpen_) {
+    if (!inSpeech_ &&
+        (long long)at - (long long)timings_.back().speechEnd >= (long long)kRevisePause) {
+      winOpen_ = false;
+      win_.clear();
+      win_.shrink_to_fit();
+      winSegments_.clear();
+    } else {
+      win_.insert(win_.end(), part, part + n);
+      winMax_ = std::max(winMax_, win_.size());
+    }
+  }
   const double sec = double(n) / kRate;
-  double sum = 0;
-  for (size_t i = 0; i < n; i++) sum += double(part[i]) * part[i];
+  double sum = 0, peak = 0;
+  for (size_t i = 0; i < n; i++) {
+    sum += double(part[i]) * part[i];
+    peak = std::max(peak, double(std::fabs(part[i])));
+  }
   const double level = std::sqrt(sum / n);
   // Noise floor: drops at once, rises slowly.
   floor_ = floor_ < 0 ? level : std::min(level, floor_ * 1.02 + 1e-5);
-  const bool speaking = level > std::max(0.012, floor_ * 3);
+  const int rule = levelRule();
+  // L2, cold start: nothing was learned in this process, and sound above the
+  // floor keeps arriving outside a segment: the estimate is its largest frame.
+  if (rule == 2 && !levelLearned && !inSpeech_) {
+    if (level > std::max(kLevelFloor, floor_ * 3)) {
+      candSec_ += sec;
+      candPeak_ = std::max(candPeak_, level);
+    }
+    if (candSec_ >= kColdSec) {
+      levelEst = candPeak_;
+      levelLearned = true;
+    }
+  }
+  // The absolute part of the threshold: fixed (rule 0), or a share of the
+  // speaker's level, never above the fixed one.
+  const double absolute =
+      rule == 0 ? vadMin() : std::min(vadMin(), std::max(kLevelFloor, kLevelRatio * levelEst));
+  const double threshold = std::max(absolute, floor_ * 3);
+  const bool speaking = level > threshold;
 
   if (!inSpeech_) {
     preroll_.emplace_back(part, part + n);
@@ -1161,7 +1296,17 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
     t.segment = segmentId_;
     t.speechStart = at;
     t.speechEnd = fed_;
+    t.floorAtOpen = floor_;
+    t.maxThreshold = threshold;
+    t.peak = peak;
+    t.speechRms = level;
+    t.framePeak = level;
+    t.absThreshold = absolute;
     timings_.push_back(t);
+    speechSq_ = sum;
+    speechN_ = n;
+    shownWords_ = false;
+    lastShown_.clear();
     segment_.clear();
     for (const auto& p : preroll_) segment_.insert(segment_.end(), p.begin(), p.end());
     preroll_.clear();
@@ -1172,15 +1317,24 @@ void LiveTranscriber::step(const float* part, size_t n, std::vector<LiveUpdate>&
     committed_.clear();
     previous_.clear();
     hasPrevious_ = false;
+    if (revise_) openContext_ = context_;  // a window this segment starts decodes with it
     return;
   }
 
   segment_.insert(segment_.end(), part, part + n);
   sinceUpdate_ += n;
+  SegmentTiming& t = timings_.back();
+  t.peak = std::max(t.peak, peak);
+  t.maxThreshold = std::max(t.maxThreshold, threshold);
+  t.framePeak = std::max(t.framePeak, level);
+  t.absThreshold = absolute;
   if (speaking) {
     speechSec_ += sec;
     silenceSec_ = 0;
-    timings_.back().speechEnd = fed_;
+    t.speechEnd = fed_;
+    speechSq_ += sum;
+    speechN_ += n;
+    t.speechRms = std::sqrt(speechSq_ / double(speechN_));
   } else {
     silenceSec_ += sec;
   }
@@ -1218,7 +1372,14 @@ void LiveTranscriber::update(std::vector<LiveUpdate>& out) {
   std::vector<std::string> shown = committed_;
   if (hyp.size() > committed_.size())
     shown.insert(shown.end(), hyp.begin() + committed_.size(), hyp.end());
-  out.push_back({segmentId_, display(shown, true), false});
+  std::string text = display(shown, true);
+  SegmentTiming& t = timings_.back();
+  if (!text.empty()) shownWords_ = t.shownWords = true;
+  t.lastShown = int(shown.size());
+  t.shownMax = std::max(t.shownMax, t.lastShown);
+  t.lastDraft = text;
+  lastShown_ = std::move(shown);
+  out.push_back({segmentId_, std::move(text), false});
 }
 
 void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
@@ -1227,9 +1388,34 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
   SegmentTiming& t = timings_.back();
   t.end = fed_;
   t.samples = segment_.size();
-  t.hasText = speechSec_ >= kMinSpeechSec;
+  t.floorAtClose = floor_;
   t.closing = std::chrono::steady_clock::now();
-  if (speechSec_ >= kMinSpeechSec) {
+  // Draft against final, for the log and --eval (the final always replaces the
+  // draft: its beam and second pass are the more accurate).
+  auto record = [&](const std::vector<std::string>& words, const std::string& text) {
+    t.finalWords = int(words.size());
+    t.hasText = !text.empty();
+    if (text.empty()) {
+      (shownWords_ ? t.erasedShown : t.erasedAfterEmpty) = true;
+      return;
+    }
+    const int shown = int(lastShown_.size()), final = int(words.size());
+    t.finalShorter = final <= shown - 2 && 2 * final < shown;
+    // The last draft word may be cut ("חו" of "חושן"), and words the final adds
+    // at the end (after a stop, a cut or skipped drafts) are not a difference.
+    if (shown - 1 >= 2) {
+      const std::vector<std::string> settled(lastShown_.begin(), lastShown_.end() - 1);
+      const std::vector<std::string> head(
+          words.begin(), words.begin() + std::min(words.size(), settled.size()));
+      t.finalDifferent = 2 * wordDistance(settled, head) >= settled.size();
+    }
+  };
+  // A segment with little speech is a cough or a click, unless a draft already
+  // showed words: then the final decode settles it (the speech of a quiet
+  // microphone may stay under the threshold).
+  std::string shown;          // revise: the segment's text as the client has it now
+  bool decodedFinal = false;  // it got a final decode
+  if (speechSec_ >= kMinSpeechSec || (keepShownWords() && shownWords_)) {
     CtcOutput r;
     const auto finalWords = recognize(kFinalBeam, &r);
     // With a second pass, it gets the final decode of the whole segment (the
@@ -1245,14 +1431,31 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
       if (finalWords.size() > committed_.size())
         words.insert(words.end(), finalWords.begin() + committed_.size(), finalWords.end());
     }
-    out.push_back({segmentId_, display(words, false), true});
+    std::string text = display(words, false);
+    record(words, text);
+    // The level rule learns from a segment whose final has text: up at once,
+    // down by half the distance.
+    if (levelRule() != 0 && t.hasText) {
+      levelEst = std::max(t.framePeak, 0.5 * levelEst + 0.5 * t.framePeak);
+      levelLearned = true;
+    }
+    out.push_back({segmentId_, std::move(text), true});
+    shown = out.back().text;
+    decodedFinal = true;
     for (const auto& w : words) context_.push_back(normalizeLmWord(w));
     if (context_.size() > 2) context_.erase(context_.begin(), context_.end() - 2);
   } else if (hasPrevious_) {
-    // Too short (a cough, a click) after a draft was shown: clear it.
+    // Too short (a cough, a click) after a draft was sent: clear it.
+    record({}, "");
     out.push_back({segmentId_, "", true});
   }
   t.decoded = std::chrono::steady_clock::now();
+  t.levelEst = levelEst;
+  // Revise: after the final text is out, the window rule (segment_ still holds the
+  // segment's audio); the live path does not wait for the worker.
+  if (revise_ && !closed_) windowOnClose(t, shown, decodedFinal);
+  shownWords_ = false;
+  lastShown_.clear();
   segment_.clear();
   segment_.shrink_to_fit();
   committed_.clear();
@@ -1260,21 +1463,286 @@ void LiveTranscriber::endSegment(std::vector<LiveUpdate>& out) {
   hasPrevious_ = false;
 }
 
-// The last draft word may be cut ("חו" of "חושן"); a library spelling would turn
-// it into an abbreviation, so it is shown as is.
+// [context_] holds the words written before this segment: a numbering word said
+// before the pause still makes the letter names after it letters.
 std::string LiveTranscriber::display(const std::vector<std::string>& words,
                                      bool lastIsDraft) const {
-  auto join = [](const std::vector<std::string>& ws, size_t n) {
-    std::string s;
-    for (size_t i = 0; i < n; i++) {
-      if (i) s += ' ';
-      s += ws[i];
+  return decoder_.display(words, context_, lastIsDraft);
+}
+
+// ---------------------------------------------------------------- revise worker
+// (engine.h, kReviseBeam.) Threads: the live path (add, finish, stop, cancel, the
+// drains and the accessors: one thread, the caller's) and the worker. Everything
+// both touch is under mu_: queue_, inFlight_, stopping_, workerRunning_, ready_,
+// lastText_, log_ and stats_. The worker reads model_, decoder_, rescorer_ and
+// hotwords_, which nothing changes after the constructor, and reviseBeam_, set
+// before it starts; it calls model_.run (the same ONNX Runtime session as the live
+// path, at the same time), decoder_.decode, rescorer_->rescore and
+// decoder_.display with the window's own context, all const but model_.run, whose
+// state (OrtState) is not changed after it is built. It never calls display() of
+// this class, which reads context_.
+
+void LiveTranscriber::enableRevise(int beam, bool singleSegments) {
+  if (revise_) return;
+  if (fed_ || calls_) throw std::logic_error("enableRevise: after audio went in");
+  reviseBeam_ = beam;
+  reviseSingle_ = singleSegments;
+  worker_ = std::thread([this] { reviseLoop(); });
+  revise_ = true;
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_.wait(lock, [this] { return workerRunning_; });
+}
+
+bool LiveTranscriber::workerStarted() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return workerRunning_;
+}
+
+bool LiveTranscriber::decodingNow() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return inFlight_;
+}
+
+size_t LiveTranscriber::queueLength() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return queue_.size() + (inFlight_ ? 1 : 0);
+}
+
+ReviseStats LiveTranscriber::reviseStats() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return stats_;
+}
+
+std::vector<Revision> LiveTranscriber::revisions() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return log_;
+}
+
+// Under mu_: moves what the worker finished to [out], whole revisions in order.
+void LiveTranscriber::take(std::vector<LiveUpdate>& out, int call) {
+  for (auto& [window, u] : ready_) {
+    if (u.revisedLast) {
+      log_[size_t(window)].delivered = call;
+      stats_.sent++;
     }
-    return s;
-  };
-  if (!lastIsDraft || words.empty()) return decoder_.display(join(words, words.size()));
-  const std::string head = decoder_.display(join(words, words.size() - 1));
-  return head.empty() ? words.back() : head + " " + words.back();
+    out.push_back(std::move(u));
+  }
+  ready_.clear();
+}
+
+void LiveTranscriber::collect(std::vector<LiveUpdate>& out, int call) {
+  std::lock_guard<std::mutex> lock(mu_);
+  take(out, call);
+}
+
+// Segment t just closed, and the client shows [shown] for it.
+void LiveTranscriber::windowOnClose(const SegmentTiming& t, const std::string& shown, bool decoded) {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    lastText_[t.segment] = shown;
+  }
+  bool join = false;
+  if (winOpen_ && t.segment >= 2) {
+    const SegmentTiming& prev = timings_[size_t(t.segment) - 2];  // the window's last segment
+    const long long pause = (long long)t.speechStart - (long long)prev.speechEnd;
+    const long long span = (long long)t.end - (long long)winStart_;
+    join = pause < (long long)kRevisePause && span <= (long long)kReviseWindow;
+  }
+  if (join) {
+    // win_ already holds every sample up to t.end (step() keeps them before this).
+    winSegments_.push_back(t.segment);
+    queueWindow();
+    return;
+  }
+  winOpen_ = true;
+  win_.assign(segment_.begin(), segment_.end());  // the stream from t.end - t.samples to t.end
+  winStart_ = t.end - t.samples;
+  winSegments_.assign(1, t.segment);
+  winContext_ = openContext_;
+  winMax_ = std::max(winMax_, win_.size());
+  if (reviseSingle_ && decoded) queueWindow();
+}
+
+void LiveTranscriber::queueWindow() {
+  ReviseJob job;
+  job.segments = winSegments_;
+  job.audio = win_;  // a copy: the window may grow while the worker decodes this one
+  job.context = winContext_;
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    job.window = int(log_.size());
+    Revision r;
+    r.window = job.window;
+    r.segments = job.segments;
+    r.samples = job.audio.size();
+    r.queuedCall = call_;
+    r.queued = now;
+    log_.push_back(std::move(r));
+    queue_.push_back(std::move(job));
+    stats_.queued++;
+    stats_.queueMax = std::max(stats_.queueMax, queue_.size() + (inFlight_ ? 1 : 0));
+  }
+  wake_.notify_one();
+}
+
+std::string LiveTranscriber::reviseDecode(const ReviseJob& job) const {
+  CtcOutput r = model_.run(job.audio.data(), job.audio.size());
+  if (r.frames == 0) return {};
+  std::vector<std::string> words;
+  for (auto& w : util::split(decoder_.decode(r, reviseBeam_, hotwords_, job.context), ' '))
+    if (!w.empty()) words.push_back(std::move(w));
+  if (rescorer_) words = rescorer_->rescore(r, std::move(words));
+  // The words written before the window, as the live path had them when its first
+  // segment opened (letter names after a numbering word said before a pause).
+  return decoder_.display(words, job.context, false);
+}
+
+void LiveTranscriber::reviseLoop() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    workerRunning_ = true;
+  }
+  idle_.notify_all();
+  while (true) {
+    ReviseJob job;
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+      if (stopping_) break;
+      job = std::move(queue_.front());
+      queue_.pop_front();
+      inFlight_ = true;
+    }
+    std::string text, error;
+    bool ok = false;
+    const auto t0 = std::chrono::steady_clock::now();
+#ifdef OTZARIA_VOICE_TEST_BUILD
+    // Test builds only: a slow machine, for the tests of the wait at the end.
+    if (const auto delay = platform::env("OTZARIA_VOICE_TEST_REVISE_DELAY_MS"); !delay.empty())
+      std::this_thread::sleep_for(std::chrono::milliseconds(atoi(delay.c_str())));
+#endif
+    try {
+      text = reviseDecode(job);
+      ok = true;
+    } catch (const std::exception& ex) {
+      error = ex.what();
+    } catch (...) {
+      error = "unknown exception";
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      inFlight_ = false;
+      Revision& r = log_[size_t(job.window)];
+      r.started = t0;
+      r.ended = t1;
+      r.decodeNs = int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+      stats_.decodeMaxNs = std::max(stats_.decodeMaxNs, r.decodeNs);
+      r.text = text;
+      r.error = error;
+      if (!ok) {
+        stats_.failed++;
+      } else if (stopping_) {
+        r.dropped = true;
+        stats_.dropped++;
+      } else {
+        r.decoded = true;
+        // The segments' last text as the client joins it (non-empty ones, by spaces).
+        std::string last;
+        for (int s : job.segments) {
+          const auto it = lastText_.find(s);
+          if (it != lastText_.end() && !it->second.empty()) last += (last.empty() ? "" : " ") + it->second;
+        }
+        if (text != last) {
+          r.sent = true;
+          // The emptied segments first and the text last, so that a client that
+          // joins the segments never shows the window's text twice.
+          const int count = int(job.segments.size());
+          for (size_t i = 1; i < job.segments.size(); i++) {
+            const int s = job.segments[i];
+            lastText_[s].clear();
+            ready_.push_back({job.window, LiveUpdate{s, std::string(), true, true, false, 0}});
+          }
+          const int first = job.segments.front();
+          lastText_[first] = text;
+          ready_.push_back({job.window, LiveUpdate{first, text, true, true, true, count}});
+        }
+      }
+    }
+    idle_.notify_all();
+  }
+  idle_.notify_all();
+}
+
+std::vector<LiveUpdate> LiveTranscriber::drainRevisions() {
+  std::vector<LiveUpdate> out;
+  if (!revise_) return out;
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_.wait(lock, [this] { return stopping_ || (queue_.empty() && !inFlight_); });
+  take(out, -1);
+  return out;
+}
+
+std::vector<LiveUpdate> LiveTranscriber::drainRevisionsFor(std::chrono::milliseconds wait, bool& idle) {
+  std::vector<LiveUpdate> out;
+  idle = true;
+  if (!revise_) return out;
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_.wait_for(lock, wait, [this] {
+    return stopping_ || !ready_.empty() || (queue_.empty() && !inFlight_);
+  });
+  take(out, -1);
+  idle = stopping_ || (queue_.empty() && !inFlight_);
+  return out;
+}
+
+void LiveTranscriber::stopWorker() {
+  const auto t0 = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    stopInfo_.decoding = inFlight_;
+    stopInfo_.queue = queue_.size() + (inFlight_ ? 1 : 0);
+    stopping_ = true;
+    // Thrown away: the windows still waiting, and finished ones no call returned.
+    for (const auto& job : queue_) log_[size_t(job.window)].dropped = true;
+    stats_.dropped += queue_.size();
+    for (const auto& [window, u] : ready_)
+      if (u.revisedLast) {
+        log_[size_t(window)].dropped = true;
+        stats_.dropped++;
+      }
+    queue_.clear();
+    ready_.clear();
+  }
+  wake_.notify_all();
+  if (worker_.joinable()) worker_.join();
+  stopInfo_.joinNs = int64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+  stopInfo_.joined = !worker_.joinable();
+}
+
+void LiveTranscriber::stopRevising() {
+  if (closed_) return;
+  closed_ = true;
+  if (revise_) stopWorker();
+  else stopInfo_.joined = true;  // no worker to join
+}
+
+std::vector<LiveUpdate> LiveTranscriber::stop() {
+  call_ = calls_++;
+  stopRevising();
+  std::vector<LiveUpdate> out;
+  if (inSpeech_) {
+    timings_.back().closedBy = "stop";
+    endSegment(out);
+  }
+  return out;
+}
+
+void LiveTranscriber::cancel() {
+  call_ = calls_++;
+  stopRevising();
 }
 
 }  // namespace voice

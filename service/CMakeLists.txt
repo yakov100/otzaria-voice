@@ -20,6 +20,8 @@ endif()
 
 option(OTZARIA_VOICE_MINIAUDIO
   "Record with miniaudio on Windows too (other systems always use it)" OFF)
+option(OTZARIA_VOICE_TEST_BUILD
+  "Test build for measurements: never installs itself (see main.cpp)" OFF)
 
 set(SRC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # common/ is shared by both features; dictation/ and tts/ belong to one each.
@@ -32,6 +34,7 @@ set(COMMON_SOURCES
   ${SRC_COMMON}/audio.cpp
   ${SRC_COMMON}/handoff.cpp
   ${SRC_DICTATION}/engine.cpp
+  ${SRC_DICTATION}/letters.cpp
   ${SRC_TTS}/light.cpp
   ${SRC_TTS}/nakdan.cpp
   ${SRC_TTS}/narrator.cpp
@@ -139,6 +142,12 @@ if(MSVC)
   target_compile_options(otzaria-voice-tests PRIVATE /utf-8 /W3 /EHsc)
 endif()
 add_test(NAME handoff COMMAND otzaria-voice-tests)
+add_executable(otzaria-voice-letters-tests tests/letters_test.cpp ${SRC_DICTATION}/letters.cpp)
+if(MSVC)
+  set_property(TARGET otzaria-voice-letters-tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  target_compile_options(otzaria-voice-letters-tests PRIVATE /utf-8 /W3 /EHsc)
+endif()
+add_test(NAME letters COMMAND otzaria-voice-letters-tests)
 if(WIN32)
   add_executable(otzaria-voice-pack-tests tests/pack_test.cpp
     ${SRC_COMMON}/pack_win.cpp ${SRC_COMMON}/platform.cpp ${SRC_COMMON}/util.cpp)
@@ -150,4 +159,13 @@ if(WIN32)
     target_compile_options(otzaria-voice-pack-tests PRIVATE /utf-8 /W3 /EHsc)
   endif()
   add_test(NAME pack COMMAND otzaria-voice-pack-tests)
+endif()
+
+if(OTZARIA_VOICE_TEST_BUILD)
+  target_compile_definitions(otzaria-voice PRIVATE OTZARIA_VOICE_TEST_BUILD)
+  # The dictation's automatic end (dictation_state.h) against made-up updates.
+  add_executable(otzaria-voice-statetest ${CMAKE_CURRENT_SOURCE_DIR}/test/statetest.cpp)
+  if(MSVC)
+    target_compile_options(otzaria-voice-statetest PRIVATE /utf-8 /W3 /EHsc)
+  endif()
 endif()
