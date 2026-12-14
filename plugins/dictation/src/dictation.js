@@ -6,6 +6,11 @@
 
 const END_AFTER_SILENCE_MS = 1500;
 const NO_SPEECH_MS = 8000;
+// From service 2.5.9 the plugin may ask for revisions ("revise"): sentences that already ended are
+// decoded again together, in the background, and their text may change (updates marked "revised").
+// Off for now (the owner, 14.12.2026, after the release measurement EXP-2026-028): the request is
+// then the same as 2.3.6's. What the plugin does with revised updates stays, for when it is on.
+const ASK_REVISE = false;
 
 let current = null; // { id, signal, segments, revision, stopping, cancelled }
 let nextId = 1;
@@ -43,15 +48,13 @@ async function dictate(options, hooks) {
   if (current) throw new ServiceError('busy', 'already dictating');
   const s = { id: nextId++, signal: {}, segments: {}, revision: {}, stopping: false, cancelled: false };
   current = s;
-  const body = JSON.stringify({
+  const request = {
     context: contextWords(options && options.before),
     endAfterSilenceMs: END_AFTER_SILENCE_MS,
     noSpeechMs: NO_SPEECH_MS,
-    // From service 2.5.9: sentences that already ended are decoded again together, in the
-    // background, and their text may change (updates marked "revised"). An older service
-    // ignores the field.
-    revise: true,
-  });
+  };
+  if (ASK_REVISE) request.revise = true; // an older service ignores the field
+  const body = JSON.stringify(request);
   let reason = 'error';
   try {
     for await (const ev of serviceLines('/dictate', { body, signal: s.signal })) {

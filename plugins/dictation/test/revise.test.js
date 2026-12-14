@@ -95,11 +95,12 @@ async function test(name, fn) {
 }
 
 (async () => {
-  await test('the dictation asks the service for revisions', async () => {
+  await test('the dictation does not ask for revisions (off from 2.3.8): the request is as in 2.3.6', async () => {
     const h = await dictateIntoField([fin(1, 'שלום')]);
     const body = JSON.parse(of(h.calls, 'network.fetchStream').find((c) => c.payload.url.endsWith('/dictate')).payload.body);
-    assert.strictEqual(body.revise, true);
+    assert.deepStrictEqual(Object.keys(body).sort(), ['context', 'endAfterSilenceMs', 'noSpeechMs']);
     assert.strictEqual(body.endAfterSilenceMs, 1500, 'the automatic end changed');
+    assert.strictEqual(body.noSpeechMs, 8000, 'the no-speech end changed');
   });
 
   await test('a revision of two sentences: the field goes straight to the revised text', async () => {
